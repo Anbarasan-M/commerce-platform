@@ -42,3 +42,16 @@ def create_business(
         raise
 
     return business
+
+def get_user_businesses(db: Session, user_id):
+    businesses = (
+        db.query(Business)
+        .join(
+            BusinessMembership,
+            Business.id == BusinessMembership.business_id
+        )
+        .filter(BusinessMembership.user_id == user_id)
+        .all()
+    )
+
+    return businesses

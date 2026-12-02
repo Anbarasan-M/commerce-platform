@@ -2,6 +2,7 @@ from fastapi import FastAPI
 
 from app.api.auth import router as auth_router
 from app.api.businesses import router as businesses_router
+from app.api.stores import router as stores_router
 
 app = FastAPI(
     title="Commerce Platform API",
@@ -11,6 +12,7 @@ app = FastAPI(
 
 app.include_router(auth_router)
 app.include_router(businesses_router)
+app.include_router(stores_router)
 
 @app.get("/")
 def root():

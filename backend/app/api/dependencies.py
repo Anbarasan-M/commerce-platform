@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 from app.database.dependencies import get_db
 from app.core.jwt import decode_access_token
 from app.models.user import User
-
+from app.models.business_membership import BusinessMembership
+from uuid import UUID
 
 bearer_scheme = HTTPBearer()
 
@@ -38,3 +39,41 @@ def get_current_user(
         )
 
     return user
+
+def get_current_business_membership(
+    business_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+) -> BusinessMembership:
+
+    membership = (
+        db.query(BusinessMembership)
+        .filter(
+            BusinessMembership.business_id == business_id,
+            BusinessMembership.user_id == current_user.id,
+            BusinessMembership.status == "active"
+        )
+        .first()
+    )
+
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have access to this business"
+        )
+
+    return membership
+
+def require_business_role(allowed_roles: list[str]):
+    def role_checker(
+        membership: BusinessMembership = Depends(get_current_business_membership)
+    ):
+        if membership.role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You don't have permission to perform this action"
+            )
+
+        return membership
+
+    return role_checker
