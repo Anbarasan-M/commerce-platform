@@ -1,17 +1,27 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
-from app.api.dependencies import get_current_user
+from app.api.dependencies import (
+    get_current_user,
+    get_current_business_membership,
+    require_business_role
+)
 
 from app.models.user import User
+from app.models.business_membership import BusinessMembership
 
-from app.schemas.business import BusinessCreate, BusinessResponse
+from app.schemas.business import BusinessCreate, BusinessResponse, BusinessUpdate
 
 from app.services.business_service import (
     create_business,
-    get_user_businesses
+    get_user_businesses,
+    get_business_by_id,
+    update_business,
+    deactivate_business
 )
+
+from uuid import UUID
 
 router = APIRouter(
     prefix="/businesses",
@@ -49,14 +59,69 @@ def get_my_businesses(
 
     return businesses
 
-@router.get("/{business_id}/owner-check")
-def check_owner_access(
+@router.get("/{business_id}", response_model=BusinessResponse)
+def get_business_endpoint(
+    business_id: UUID,
+    db: Session = Depends(get_db),
+    membership: BusinessMembership = Depends(get_current_business_membership)
+):
+    business = get_business_by_id(
+        db=db,
+        business_id=membership.business_id
+    )
+
+    if business is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Business not found"
+        )
+
+    return business
+
+@router.patch("/{business_id}", response_model=BusinessResponse)
+def update_business_endpoint(
+    business_id: UUID,
+    business_data: BusinessUpdate,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+    db: Session = Depends(get_db)
+):
+    try:
+        return update_business(
+            db=db,
+            business_id=membership.business_id,
+            business_data=business_data
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        )
+        
+@router.delete("/{business_id}", response_model=BusinessResponse)
+def deactivate_business_endpoint(
+    business_id: UUID,
     membership: BusinessMembership = Depends(
         require_business_role(["owner"])
-    )
+    ),
+    db: Session = Depends(get_db)
 ):
-    return {
-        "message": "Owner access granted",
-        "business_id": str(membership.business_id),
-        "role": membership.role
-    }
+    try:
+        return deactivate_business(
+            db=db,
+            business_id=membership.business_id
+        )
+
+    except ValueError as e:
+        error_status = (
+            status.HTTP_404_NOT_FOUND
+            if str(e) == "Business not found"
+            else status.HTTP_409_CONFLICT
+        )
+
+        raise HTTPException(
+            status_code=error_status,
+            detail=str(e)
+        )

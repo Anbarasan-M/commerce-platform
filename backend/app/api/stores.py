@@ -17,7 +17,9 @@ from app.schemas.store import (
 from app.services.store_service import (
     create_store,
     get_business_store,
-    update_business_store
+    update_business_store,
+    get_business_stores,
+    deactivate_store
 )
 
 
@@ -103,6 +105,52 @@ def update_store_endpoint(
             business_id=membership.business_id,
             store_id=store_id,
             store_data=store_data
+        )
+
+    except ValueError as e:
+        error_status = (
+            status.HTTP_404_NOT_FOUND
+            if str(e) == "Store not found"
+            else status.HTTP_409_CONFLICT
+        )
+
+        raise HTTPException(
+            status_code=error_status,
+            detail=str(e)
+        )
+        
+@router.get("/{business_id}/stores", response_model=list[StoreResponse])
+def get_business_stores_endpoint(
+    business_id: UUID,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+    db: Session = Depends(get_db)
+):
+    stores = get_business_stores(
+        db=db,
+        business_id=membership.business_id
+    )
+
+    return stores
+
+@router.delete(
+    "/{business_id}/stores/{store_id}",
+    response_model=StoreResponse
+)
+def deactivate_store_endpoint(
+    business_id: UUID,
+    store_id: UUID,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+    db: Session = Depends(get_db)
+):
+    try:
+        return deactivate_store(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store_id
         )
 
     except ValueError as e:

@@ -137,3 +137,41 @@ def update_business_store(
         raise
 
     return store
+
+def get_business_stores(db: Session, business_id):
+    stores = (
+        db.query(Store)
+        .filter(Store.business_id == business_id)
+        .all()
+    )
+
+    return stores
+
+def deactivate_store(db: Session, business_id, store_id) -> Store:
+
+    store = (
+        db.query(Store)
+        .filter(
+            Store.id == store_id,
+            Store.business_id == business_id
+        )
+        .first()
+    )
+
+    if not store:
+        raise ValueError("Store not found")
+
+    if store.status == "inactive":
+        raise ValueError("Store is already inactive")
+
+    try:
+        store.status = "inactive"
+
+        db.commit()
+        db.refresh(store)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return store
