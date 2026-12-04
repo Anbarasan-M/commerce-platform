@@ -3,9 +3,14 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
+
 from app.core.jwt import decode_access_token
+
 from app.models.user import User
 from app.models.business_membership import BusinessMembership
+from app.models.business import Business
+from app.models.store import Store
+
 from uuid import UUID
 
 bearer_scheme = HTTPBearer()
@@ -62,6 +67,24 @@ def get_current_business_membership(
             detail="You don't have access to this business"
         )
 
+    business = (
+        db.query(Business)
+        .filter(Business.id == business_id)
+        .first()
+    )
+
+    if business is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Business not found"
+        )
+
+    if business.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This business is inactive"
+        )
+
     return membership
 
 def require_business_role(allowed_roles: list[str]):
@@ -77,3 +100,35 @@ def require_business_role(allowed_roles: list[str]):
         return membership
 
     return role_checker
+
+def get_active_store(
+    business_id: UUID,
+    store_id: UUID,
+    membership: BusinessMembership = Depends(
+        get_current_business_membership
+    ),
+    db: Session = Depends(get_db)
+) -> Store:
+
+    store = (
+        db.query(Store)
+        .filter(
+            Store.id == store_id,
+            Store.business_id == membership.business_id
+        )
+        .first()
+    )
+
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Store not found"
+        )
+
+    if store.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This store is inactive"
+        )
+
+    return store
