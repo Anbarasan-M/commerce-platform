@@ -1,0 +1,92 @@
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+from fastapi import Query
+
+from app.database.dependencies import get_db
+from app.api.dependencies import get_current_business_membership
+from app.api.dependencies import (
+    require_business_role,
+    get_active_store
+)
+
+from app.models.business_membership import BusinessMembership
+from app.models.store import Store
+from app.schemas.product import ProductCreate, ProductResponse, ProductListResponse
+from app.services.product_service import create_product, get_business_products
+
+
+router = APIRouter(
+    prefix="/businesses",
+    tags=["Products"]
+)
+
+
+@router.post(
+    "/{business_id}/stores/{store_id}/products",
+    response_model=ProductResponse,
+    status_code=status.HTTP_201_CREATED
+)
+def create_business_product(
+    business_id: UUID,
+    store_id: UUID,
+    product_data: ProductCreate,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+    store: Store = Depends(get_active_store),
+    db: Session = Depends(get_db)
+):
+    try:
+        return create_product(
+            db=db,
+            product_data=product_data,
+            business_id=membership.business_id,
+            store_id=store.id
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+        
+@router.get(
+    "/{business_id}/stores/{store_id}/products",
+    response_model=ProductListResponse
+)
+def list_business_products(
+    business_id: UUID,
+    store_id: UUID,
+
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+
+    category_id: UUID | None = None,
+    search: str | None = None,
+
+    membership: BusinessMembership = Depends(
+        get_current_business_membership
+    ),
+
+    store: Store = Depends(get_active_store),
+
+    db: Session = Depends(get_db)
+):
+    try:
+        return get_business_products(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store.id,
+            page=page,
+            page_size=page_size,
+            category_id=category_id,
+            search=search
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )

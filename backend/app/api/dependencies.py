@@ -32,7 +32,18 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    user_id = payload.get("sub")
+    user_id_raw = payload.get("sub")
+    try:
+        user_id = UUID(user_id_raw) if user_id_raw else None
+    except ValueError:
+        user_id = None
+
+    if user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
 
     user = db.query(User).filter(User.id == user_id).first()
 
