@@ -48,3 +48,11 @@ class ProductListResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+    
+
+class ProductUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=200)
+    slug: str | None = Field(default=None, min_length=2, max_length=220)
+    description: str | None = None
+    brand: str | None = Field(default=None, max_length=100)
+    category_ids: list[UUID] | None = None

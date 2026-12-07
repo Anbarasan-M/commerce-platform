@@ -13,8 +13,13 @@ from app.api.dependencies import (
 
 from app.models.business_membership import BusinessMembership
 from app.models.store import Store
-from app.schemas.product import ProductCreate, ProductResponse, ProductListResponse
-from app.services.product_service import create_product, get_business_products
+from app.schemas.product import ProductCreate, ProductResponse, ProductListResponse, ProductUpdate
+from app.services.product_service import (
+    create_product,
+    get_business_products,
+    get_product_by_id,
+    update_product, 
+    delete_product)
 
 
 router = APIRouter(
@@ -88,5 +93,109 @@ def list_business_products(
     except ValueError as e:
         raise HTTPException(
             status_code=400,
+            detail=str(e)
+        )
+        
+@router.get(
+    "/{business_id}/stores/{store_id}/products/{product_id}",
+    response_model=ProductResponse,
+    status_code=status.HTTP_200_OK
+)
+def get_product(
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    membership: BusinessMembership = Depends(
+        get_current_business_membership
+    ),
+    store: Store = Depends(get_active_store),
+    db: Session = Depends(get_db)
+):
+    try:
+        return get_product_by_id(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store.id,
+            product_id=product_id
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e)
+        )
+        
+        
+@router.patch(
+    "/{business_id}/stores/{store_id}/products/{product_id}",
+    response_model=ProductResponse,
+    status_code=status.HTTP_200_OK
+)
+def update_business_product(
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    product_data: ProductUpdate,
+
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+
+    store: Store = Depends(get_active_store),
+
+    db: Session = Depends(get_db)
+):
+    try:
+        return update_product(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store.id,
+            product_id=product_id,
+            product_data=product_data
+        )
+
+    except ValueError as e:
+        message = str(e)
+
+        if message == "Product not found":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=message
+            )
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=message
+        )
+        
+        
+@router.delete(
+    "/{business_id}/stores/{store_id}/products/{product_id}",
+    status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_business_product(
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+
+    store: Store = Depends(get_active_store),
+
+    db: Session = Depends(get_db)
+):
+    try:
+        delete_product(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store.id,
+            product_id=product_id
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
             detail=str(e)
         )

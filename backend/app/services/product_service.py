@@ -8,6 +8,8 @@ from app.models.store import Store
 from app.models.business import Business
 from app.schemas.product import ProductCreate
 from math import ceil
+from uuid import UUID
+
 
 def create_product(
     db: Session,
@@ -201,3 +203,150 @@ def get_product_by_id(
         raise ValueError("Product not found")
 
     return product
+
+def update_product(
+    db: Session,
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    product_data: ProductUpdate
+) -> Product:
+
+    # 1. Find the product within the requested business and store
+    product = (
+        db.query(Product)
+        .options(selectinload(Product.categories))
+        .filter(
+            Product.id == product_id,
+            Product.business_id == business_id,
+            Product.store_id == store_id,
+            Product.status != "inactive"
+        )
+        .first()
+    )
+
+    if product is None:
+        raise ValueError("Product not found")
+
+    # 2. Get only fields supplied by the client
+    update_data = product_data.model_dump(exclude_unset=True)
+
+    # 3. Handle category IDs separately
+    category_ids = update_data.pop("category_ids", None)
+
+    # 4. Update name
+    if "name" in update_data:
+        if update_data["name"] is None:
+            raise ValueError("Product name cannot be null")
+
+        name = update_data["name"].strip()
+
+        if not name:
+            raise ValueError("Product name cannot be empty")
+
+        product.name = name
+
+    # 5. Update slug
+    if "slug" in update_data:
+        if update_data["slug"] is None:
+            raise ValueError("Product slug cannot be null")
+
+        slug = update_data["slug"].strip().lower()
+
+        if not slug:
+            raise ValueError("Product slug cannot be empty")
+
+        existing_product = (
+            db.query(Product)
+            .filter(
+                Product.business_id == business_id,
+                Product.store_id == store_id,
+                Product.slug == slug,
+                Product.id != product_id
+            )
+            .first()
+        )
+
+        if existing_product:
+            raise ValueError("Product slug already exists")
+
+        product.slug = slug
+
+    # 6. Update description and brand
+    if "description" in update_data:
+        product.description = update_data["description"]
+
+    if "brand" in update_data:
+        product.brand = update_data["brand"]
+
+    # 7. Update category associations if category_ids was supplied
+    if category_ids is not None:
+
+        unique_category_ids = set(category_ids)
+
+        if unique_category_ids:
+            categories = (
+                db.query(Category)
+                .filter(
+                    Category.id.in_(unique_category_ids),
+                    Category.business_id == business_id,
+                    Category.status == "active"
+                )
+                .all()
+            )
+
+            if len(categories) != len(unique_category_ids):
+                raise ValueError(
+                    "One or more categories are invalid or inactive"
+                )
+
+            product.categories = categories
+
+        else:
+            product.categories = []
+
+    # 8. Save changes
+    try:
+        db.commit()
+        db.refresh(product)
+
+    except IntegrityError:
+        db.rollback()
+        raise ValueError("Product slug already exists")
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return product
+
+
+def delete_product(
+    db: Session,
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID
+) -> None:
+
+    product = (
+        db.query(Product)
+        .filter(
+            Product.id == product_id,
+            Product.business_id == business_id,
+            Product.store_id == store_id,
+            Product.status != "inactive"
+        )
+        .first()
+    )
+
+    if product is None:
+        raise ValueError("Product not found")
+
+    try:
+        product.status = "inactive"
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
