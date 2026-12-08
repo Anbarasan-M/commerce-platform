@@ -1,5 +1,17 @@
-from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from uuid import UUID
+
+from fastapi import (
+    Depends,
+    Header,
+    HTTPException,
+    status,
+)
+
+from fastapi.security import (
+    HTTPBearer,
+    HTTPAuthorizationCredentials,
+)
+
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
@@ -11,7 +23,8 @@ from app.models.business_membership import BusinessMembership
 from app.models.business import Business
 from app.models.store import Store
 
-from uuid import UUID
+from app.services.cart_service import get_active_cart
+
 
 bearer_scheme = HTTPBearer()
 
@@ -33,8 +46,10 @@ def get_current_user(
         )
 
     user_id_raw = payload.get("sub")
+
     try:
         user_id = UUID(user_id_raw) if user_id_raw else None
+
     except ValueError:
         user_id = None
 
@@ -45,7 +60,11 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    user = db.query(User).filter(User.id == user_id).first()
+    user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .first()
+    )
 
     if user is None or not user.is_active:
         raise HTTPException(
@@ -55,6 +74,7 @@ def get_current_user(
         )
 
     return user
+
 
 def get_current_business_membership(
     business_id: UUID,
@@ -98,10 +118,15 @@ def get_current_business_membership(
 
     return membership
 
+
 def require_business_role(allowed_roles: list[str]):
+
     def role_checker(
-        membership: BusinessMembership = Depends(get_current_business_membership)
+        membership: BusinessMembership = Depends(
+            get_current_business_membership
+        )
     ):
+
         if membership.role not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -111,6 +136,7 @@ def require_business_role(allowed_roles: list[str]):
         return membership
 
     return role_checker
+
 
 def get_active_store(
     business_id: UUID,
@@ -143,3 +169,37 @@ def get_active_store(
         )
 
     return store
+
+
+def get_current_cart(
+    business_id: UUID,
+    store_id: UUID,
+    session_id: UUID = Header(
+        alias="X-Cart-Session"
+    ),
+    db: Session = Depends(get_db)
+):
+
+    try:
+
+        cart = get_active_cart(
+            db,
+            business_id,
+            store_id,
+            session_id
+        )
+
+        return cart
+
+    except ValueError as error:
+
+        status_code = (
+            410
+            if "expired" in str(error).lower()
+            else 404
+        )
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=str(error)
+        )
