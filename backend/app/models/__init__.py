@@ -5,3 +5,6 @@ from app.models.store import Store
 from app.models.product import Product
 from app.models.category import Category
 from app.models.product_category import ProductCategory
+from app.models.product_variant import ProductVariant
+from app.models.inventory import Inventory
+from app.models.inventory_movement import InventoryMovement

@@ -5,6 +5,8 @@ from app.api.businesses import router as businesses_router
 from app.api.stores import router as stores_router
 from app.api.categories import router as categories_router
 from app.api.products import router as products_router
+from app.api.product_variants import router as product_variants_router
+from app.api.inventory import router as inventory_router
 
 app = FastAPI(
     title="Commerce Platform API",
@@ -17,6 +19,8 @@ app.include_router(businesses_router)
 app.include_router(stores_router)
 app.include_router(categories_router)
 app.include_router(products_router)
+app.include_router(product_variants_router)
+app.include_router(inventory_router)
 
 @app.get("/")
 def root():
