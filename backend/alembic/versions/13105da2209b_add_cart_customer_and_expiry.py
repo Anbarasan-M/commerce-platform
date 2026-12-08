@@ -37,3 +37,11 @@ def downgrade() -> None:
     op.drop_column('carts', 'expires_at')
     op.drop_column('carts', 'customer_id')
     # ### end Alembic commands ###
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    op.add_column('carts', sa.Column('customer_id', sa.Uuid(), nullable=True))
+    op.add_column('carts', sa.Column('expires_at', sa.DateTime(timezone=True), nullable=True))
+    op.execute("UPDATE carts SET expires_at = NOW() + INTERVAL '30 days' WHERE expires_at IS NULL")
+    op.alter_column('carts', 'expires_at', nullable=False)
+    op.create_foreign_key(None, 'carts', 'customers', ['customer_id'], ['id'], ondelete='SET NULL')
