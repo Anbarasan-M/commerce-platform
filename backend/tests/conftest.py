@@ -20,6 +20,7 @@ from app.main import app as fastapi_app
 from app.models.business import Business
 from app.models.business_membership import BusinessMembership
 from app.models.category import Category
+from app.models.customer import Customer
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
@@ -261,6 +262,33 @@ def create_variant(db_session: Session):
         return variant
 
     return _create_variant
+
+
+@pytest.fixture()
+def create_customer(db_session: Session):
+    def _create_customer(
+        *,
+        business: Business,
+        first_name: str = "Jane",
+        last_name: str = "Doe",
+        email: str | None = None,
+        phone: str | None = None,
+        status: str = "active",
+    ) -> Customer:
+        customer = Customer(
+            business_id=business.id,
+            first_name=first_name,
+            last_name=last_name,
+            email=email,
+            phone=phone,
+            status=status,
+        )
+        db_session.add(customer)
+        db_session.commit()
+        db_session.refresh(customer)
+        return customer
+
+    return _create_customer
 
 
 @pytest.fixture()
