@@ -1,0 +1,370 @@
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from app.models.payment import Payment
+from app.models.order import Order
+from app.models.payment_webhook_event import PaymentWebhookEvent
+
+from app.models.refund import Refund
+from sqlalchemy import func
+from decimal import Decimal
+
+def process_razorpay_webhook(
+    db: Session,
+    event_id: str,
+    payload: dict,
+) -> dict:
+
+    event_type = payload.get("event")
+
+    if not event_type:
+        raise ValueError("Missing webhook event type")
+
+    # Insert the event first.
+    # ON CONFLICT prevents duplicate event processing.
+    dialect = db.get_bind().dialect.name
+    insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
+
+    statement = (
+        insert_fn(PaymentWebhookEvent)
+        .values(
+            id=uuid.uuid4(),
+            event_id=event_id,
+            event_type=event_type,
+            payload=payload,
+            status="processed",
+            received_at=datetime.now(timezone.utc),
+        )
+        .on_conflict_do_nothing(
+            index_elements=["event_id"]
+        )
+        .returning(PaymentWebhookEvent.id)
+    )
+
+    inserted_event_id = db.execute(statement).scalar_one_or_none()
+
+    if inserted_event_id is None:
+        db.rollback()
+
+        return {
+            "message": "Duplicate webhook ignored",
+            "event_id": event_id,
+        }
+
+    try:
+        # Process refund events.
+        if event_type in {
+            "refund.created",
+            "refund.processed",
+            "refund.failed",
+        }:
+            result = process_refund_webhook(
+                db=db,
+                event_type=event_type,
+                payload=payload,
+            )
+
+            db.commit()
+
+            return {
+                **result,
+                "event_id": event_id,
+                "event_type": event_type,
+            }
+
+
+        # Process payment events.
+        if event_type not in {
+            "payment.authorized",
+            "payment.captured",
+            "payment.failed",
+        }:
+            db.commit()
+
+            return {
+                "message": "Event received but not processed",
+                "event_id": event_id,
+                "event_type": event_type,
+            }
+        payment_entity = (
+            payload.get("payload", {})
+            .get("payment", {})
+            .get("entity", {})
+        )
+
+        gateway_payment_id = payment_entity.get("id")
+        gateway_order_id = payment_entity.get("order_id")
+
+        if not gateway_payment_id or not gateway_order_id:
+            raise ValueError("Invalid payment entity in webhook")
+
+        payment = db.execute(
+            select(Payment)
+            .where(
+                Payment.provider == "razorpay",
+                Payment.provider_order_id == gateway_order_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not payment:
+            raise ValueError("Payment record not found")
+
+        # Verify amount and currency against our internal record.
+        expected_amount = int(payment.amount * 100)
+
+        if int(payment_entity.get("amount", -1)) != expected_amount:
+            raise ValueError("Payment amount mismatch")
+
+        if payment_entity.get("currency") != payment.currency:
+            raise ValueError("Payment currency mismatch")
+
+        order = db.execute(
+            select(Order)
+            .where(Order.id == payment.order_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Associated order not found")
+
+        gateway_status = payment_entity.get("status")
+
+        # Never allow an old failure event to overwrite a captured payment.
+        if payment.status == "captured":
+            db.commit()
+
+            return {
+                "message": "Payment already captured",
+                "event_id": event_id,
+            }
+
+        if event_type == "payment.authorized":
+            if gateway_status in {"authorized", "captured"}:
+                payment.status = (
+                    "captured" if gateway_status == "captured"
+                    else "authorized"
+                )
+
+                payment.provider_payment_id = gateway_payment_id
+                payment.payment_method = payment_entity.get("method")
+
+        elif event_type == "payment.captured":
+            if gateway_status != "captured":
+                raise ValueError("Payment is not captured at gateway")
+
+            if order.payment_status == "paid":
+                # Preserve the gateway capture for investigation.
+                payment.status = "captured"
+                payment.provider_payment_id = gateway_payment_id
+                payment.payment_method = payment_entity.get("method")
+                payment.failure_reason = (
+                    "Additional captured payment; reconciliation required"
+                )
+            else:
+                payment.status = "captured"
+                payment.provider_payment_id = gateway_payment_id
+                payment.payment_method = payment_entity.get("method")
+                payment.failure_reason = None
+
+                order.payment_status = "paid"
+
+        elif event_type == "payment.failed":
+            if gateway_status == "failed":
+                payment.status = "failed"
+                payment.provider_payment_id = gateway_payment_id
+                payment.failure_reason = (
+                    payment_entity.get("error_description")
+                    or payment_entity.get("error_reason")
+                    or "Payment failed"
+                )
+
+        db.commit()
+
+        return {
+            "message": "Webhook processed successfully",
+            "event_id": event_id,
+            "event_type": event_type,
+        }
+
+    except Exception as exc:
+        db.rollback()
+        raise
+    
+    
+def recalculate_payment_refund_status(
+    db: Session,
+    payment: Payment,
+) -> None:
+    """
+    Recalculate payment status based on successfully processed refunds.
+    """
+
+    db.flush()
+
+    processed_amount = db.execute(
+        select(func.coalesce(func.sum(Refund.amount), 0))
+        .where(
+            Refund.payment_id == payment.id,
+            Refund.status == "processed",
+        )
+    ).scalar_one()
+
+    processed_amount = Decimal(str(processed_amount))
+    payment_amount = Decimal(str(payment.amount))
+
+    if processed_amount >= payment_amount:
+        payment.status = "refunded"
+
+    elif processed_amount > 0:
+        payment.status = "partially_refunded"
+
+    else:
+        payment.status = "captured"
+
+
+def process_refund_webhook(
+    db: Session,
+    event_type: str,
+    payload: dict,
+) -> dict:
+    """
+    Process Razorpay refund webhook events.
+    """
+
+    refund_entity = (
+        payload.get("payload", {})
+        .get("refund", {})
+        .get("entity", {})
+    )
+
+    gateway_refund_id = refund_entity.get("id")
+    gateway_payment_id = refund_entity.get("payment_id")
+
+    if not gateway_refund_id or not gateway_payment_id:
+        raise ValueError("Invalid refund entity in webhook")
+
+    gateway_amount = refund_entity.get("amount")
+
+    if gateway_amount is None:
+        raise ValueError("Refund amount missing")
+
+    try:
+        refund_amount = Decimal(str(gateway_amount)) / Decimal("100")
+    except Exception:
+        raise ValueError("Invalid refund amount")
+
+    gateway_currency = refund_entity.get("currency")
+    gateway_status = refund_entity.get("status")
+
+    if gateway_status not in {"pending", "processed", "failed"}:
+        raise ValueError("Invalid refund status")
+
+    # Locate our refund using Razorpay's refund ID.
+    refund = db.execute(
+        select(Refund)
+        .where(
+            Refund.provider == "razorpay",
+            Refund.provider_refund_id == gateway_refund_id,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    # The webhook can arrive before the API submission transaction
+    # stores the Razorpay refund ID. Try our internal receipt as fallback.
+    if refund is None:
+        receipt = refund_entity.get("receipt")
+
+        if receipt:
+            refund = db.execute(
+                select(Refund)
+                .where(
+                    Refund.provider == "razorpay",
+                    Refund.refund_number == receipt,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+
+    if refund is None:
+        raise ValueError("Refund record not found")
+
+    payment = db.execute(
+        select(Payment)
+        .where(Payment.id == refund.payment_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if payment is None:
+        raise ValueError("Associated payment not found")
+
+    # Validate the gateway data against our database.
+    if payment.provider_payment_id != gateway_payment_id:
+        raise ValueError("Refund payment ID mismatch")
+
+    if refund_amount != Decimal(str(refund.amount)):
+        raise ValueError("Refund amount mismatch")
+
+    if gateway_currency != refund.currency:
+        raise ValueError("Refund currency mismatch")
+
+    # Ensure an existing Razorpay refund ID cannot be replaced.
+    if (
+        refund.provider_refund_id
+        and refund.provider_refund_id != gateway_refund_id
+    ):
+        raise ValueError("Refund ID mismatch")
+
+    refund.provider_refund_id = gateway_refund_id
+
+    # A terminal state must never be overwritten by a stale event.
+    if refund.status in {"processed", "failed"}:
+        if refund.status != gateway_status:
+            return {
+                "message": "Conflicting terminal refund event ignored",
+                "refund_id": gateway_refund_id,
+                "current_status": refund.status,
+                "received_status": gateway_status,
+                "reconciliation_required": True,
+            }
+
+        return {
+            "message": "Refund already in terminal state",
+            "refund_id": gateway_refund_id,
+            "status": refund.status,
+        }
+
+    if event_type == "refund.created":
+        refund.status = "pending"
+
+    elif event_type == "refund.processed":
+        if gateway_status != "processed":
+            raise ValueError(
+                "Refund processed event has invalid gateway status"
+            )
+
+        refund.status = "processed"
+
+    elif event_type == "refund.failed":
+        if gateway_status != "failed":
+            raise ValueError(
+                "Refund failed event has invalid gateway status"
+            )
+
+        refund.status = "failed"
+
+    refund.speed_processed = refund_entity.get("speed_processed")
+    refund.gateway_response = refund_entity
+
+    recalculate_payment_refund_status(db, payment)
+
+    return {
+        "message": "Refund webhook processed successfully",
+        "refund_id": gateway_refund_id,
+        "status": refund.status,
+        "payment_status": payment.status,
+    }

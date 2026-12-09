@@ -1,0 +1,58 @@
+from fastapi import APIRouter, Request, Header, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database.dependencies import get_db
+from app.services.payment_gateway import (
+    verify_razorpay_webhook_signature,
+)
+from app.services.payment_webhook_service import (
+    process_razorpay_webhook,
+)
+
+
+router = APIRouter(
+    prefix="/webhooks",
+    tags=["Payment Webhooks"],
+)
+
+
+@router.post("/razorpay")
+async def razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str = Header(
+        alias="X-Razorpay-Signature"
+    ),
+    x_razorpay_event_id: str = Header(
+        alias="x-razorpay-event-id"
+    ),
+    db: Session = Depends(get_db),
+):
+    # Read the exact original request body.
+    raw_body = await request.body()
+
+    # Verify before parsing or processing.
+    verify_razorpay_webhook_signature(
+        raw_body,
+        x_razorpay_signature,
+    )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid webhook JSON",
+        )
+
+    try:
+        return process_razorpay_webhook(
+            db=db,
+            event_id=x_razorpay_event_id,
+            payload=payload,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )

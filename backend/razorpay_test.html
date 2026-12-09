@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Razorpay Test Checkout</title>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+</head>
+<body>
+  <button id="pay-btn">Pay with Razorpay</button>
+  <pre id="output"></pre>
+
+  <script>
+    const options = {
+      key: "rzp_test_U9nLbTVknQOXu0",
+      amount: 59900, // PASTE_AMOUNT_IN_PAISE
+      currency: "INR",
+      name: "Urban Threads",
+      order_id: "order_U9np7MvTevZF7r",
+      handler: function (response) {
+        document.getElementById("output").textContent = JSON.stringify({
+          razorpay_payment_id: response.razorpay_payment_id,
+          razorpay_order_id: response.razorpay_order_id,
+          razorpay_signature: response.razorpay_signature
+        }, null, 2);
+      }
+    };
+    document.getElementById("pay-btn").onclick = () => new Razorpay(options).open();
+  </script>
+</body>
+</html>
