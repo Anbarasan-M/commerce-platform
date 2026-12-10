@@ -1,12 +1,17 @@
 from decimal import Decimal
+import hashlib
+import hmac
+import json
 import uuid
 
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
+from app.models.cart import Cart
 from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.payment import Payment
+from app.models.payment_webhook_event import PaymentWebhookEvent
 
 
 _SHIPPING_ADDRESS = {
@@ -403,3 +408,153 @@ def test_payment_auth_guards(
         ).status_code
         == 403
     )
+
+
+def test_checkout_to_payment_capture_webhook_lifecycle(
+    client: TestClient,
+    db_session,
+    monkeypatch,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    # 1. Create business, store, product, variant, and inventory.
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="LIFE-1", price=Decimal("599.00"), status="active"
+    )
+    inventory = Inventory(
+        variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0
+    )
+    db_session.add(inventory)
+    db_session.commit()
+
+    # 2. Create a cart and add a product.
+    cart_resp = client.post(f"/businesses/{business.id}/stores/{store.id}/carts")
+    assert cart_resp.status_code == 201
+    session_id = cart_resp.json()["session_id"]
+
+    add_resp = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/items",
+        json={"variant_id": str(variant.id), "quantity": 2},
+        headers={"X-Cart-Session": session_id},
+    )
+    assert add_resp.status_code == 200
+
+    # 3. Checkout and create an order.
+    checkout_resp = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+        json={
+            "customer_name": "Anbarasan",
+            "customer_email": "anbu@gmail.com",
+            "customer_phone": "+919876543210",
+            "shipping_address": _SHIPPING_ADDRESS,
+        },
+        headers={"X-Cart-Session": session_id},
+    )
+    assert checkout_resp.status_code == 201
+    order_id = uuid.UUID(checkout_resp.json()["id"])
+
+    # 4. Initiate a Razorpay payment through the API.
+    init_resp = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/payments",
+        json={"provider": "razorpay"},
+        headers=auth_headers(owner),
+    )
+    assert init_resp.status_code == 200
+    payment_id = uuid.UUID(init_resp.json()["id"])
+    assert init_resp.json()["status"] == "pending"
+
+    # 5. Create a Razorpay order using a mocked gateway.
+    class _FakeOrderApi:
+        def create(self, data):
+            assert data["amount"] == 119800
+            assert data["currency"] == "INR"
+            return {
+                "id": "order_rzp_lifecycle_123",
+                "amount": 119800,
+                "currency": "INR",
+                "status": "created",
+            }
+
+    class _FakeClient:
+        order = _FakeOrderApi()
+
+    monkeypatch.setattr(
+        "app.services.payment_service.get_razorpay_client", lambda: _FakeClient()
+    )
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", "rzp_test_lifecycle_key")
+
+    gw_resp = client.post(
+        f"/businesses/{business.id}/payments/{payment_id}/razorpay-order",
+        headers=auth_headers(owner),
+    )
+    assert gw_resp.status_code == 200
+    assert gw_resp.json()["razorpay_order_id"] == "order_rzp_lifecycle_123"
+
+    # 6. Send a correctly signed payment.captured webhook.
+    monkeypatch.setattr(settings, "RAZORPAY_WEBHOOK_SECRET", "lifecycle_secret")
+    webhook_payload = {
+        "event": "payment.captured",
+        "payload": {
+            "payment": {
+                "entity": {
+                    "id": "pay_rzp_lifecycle_123",
+                    "order_id": "order_rzp_lifecycle_123",
+                    "amount": 119800,
+                    "currency": "INR",
+                    "status": "captured",
+                    "method": "upi",
+                }
+            }
+        },
+    }
+    raw_body = json.dumps(webhook_payload, separators=(",", ":"))
+    signature = hmac.new(
+        b"lifecycle_secret",
+        raw_body.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    wh_resp = client.post(
+        "/webhooks/razorpay",
+        content=raw_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": signature,
+            "x-razorpay-event-id": "evt_lifecycle_capture_001",
+        },
+    )
+    assert wh_resp.status_code == 200
+    assert wh_resp.json()["message"] == "Webhook processed successfully"
+
+    # 7. Verify the final database state.
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    payment = db_session.get(Payment, payment_id)
+    cart = db_session.query(Cart).filter(Cart.session_id == uuid.UUID(session_id)).one()
+    webhook_event = (
+        db_session.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.event_id == "evt_lifecycle_capture_001")
+        .one()
+    )
+    db_session.refresh(inventory)
+
+    assert payment.status == "captured"
+    assert payment.provider_order_id == "order_rzp_lifecycle_123"
+    assert payment.provider_payment_id == "pay_rzp_lifecycle_123"
+    assert payment.payment_method == "upi"
+    assert payment.failure_reason is None
+    assert order.payment_status == "paid"
+    assert order.status == "pending"
+    assert cart.status == "converted"
+    assert inventory.quantity_on_hand == 10
+    assert inventory.reserved_quantity == 2
+    assert webhook_event.status == "processed"
+    assert webhook_event.event_type == "payment.captured"

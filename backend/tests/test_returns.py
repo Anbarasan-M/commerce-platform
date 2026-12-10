@@ -1,10 +1,14 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
+import hmac
+import json
 import uuid
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.models.cart import Cart
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
@@ -12,7 +16,7 @@ from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.payment import Payment
 from app.models.refund import Refund
-from app.models.returns import Return
+from app.models.returns import Return, ReturnItem
 from app.models.shipment import Shipment, ShipmentItem
 from app.schemas.returns import (
     ReturnApproval,
@@ -1267,3 +1271,321 @@ def test_initiate_return_refund_previously_processed_refund_not_duplicated(
         dup_resp.json()["detail"]
         == "Refunds have already been initiated for this return"
     )
+
+
+def test_return_to_refund_webhook_lifecycle(
+    client: TestClient,
+    db_session,
+    monkeypatch,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    # ---------------------------------------------------------
+    # 1. Seed business, store, product, variant, and inventory
+    # ---------------------------------------------------------
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="E2E-RET-1", price=Decimal("500.00"), status="active"
+    )
+    inventory = Inventory(
+        variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0
+    )
+    db_session.add(inventory)
+    db_session.commit()
+
+    # ---------------------------------------------------------
+    # 2. Create cart, add 2 units, and checkout
+    # ---------------------------------------------------------
+    session_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts"
+    ).json()["session_id"]
+
+    add_resp = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/items",
+        json={"variant_id": str(variant.id), "quantity": 2},
+        headers={"X-Cart-Session": session_id},
+    )
+    assert add_resp.status_code == 200
+
+    checkout_resp = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+        json={
+            "customer_name": "Anbarasan",
+            "customer_email": "anbu@gmail.com",
+            "customer_phone": "+919876543210",
+            "shipping_address": _SHIPPING_ADDRESS,
+        },
+        headers={"X-Cart-Session": session_id},
+    )
+    assert checkout_resp.status_code == 201
+    order_data = checkout_resp.json()
+    order_id = uuid.UUID(order_data["id"])
+    order_item_id = order_data["items"][0]["id"]
+
+    # ---------------------------------------------------------
+    # 3. Initiate payment and create Razorpay gateway order
+    # ---------------------------------------------------------
+    pay_resp = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/payments",
+        json={"provider": "razorpay"},
+        headers=auth_headers(owner),
+    )
+    assert pay_resp.status_code == 200
+    payment_id = uuid.UUID(pay_resp.json()["id"])
+
+    class _FakeOrderApi:
+        def create(self, data):
+            assert data["amount"] == 100000
+            return {
+                "id": "order_e2e_1",
+                "amount": 100000,
+                "currency": "INR",
+                "status": "created",
+            }
+
+    class _FakeClient:
+        order = _FakeOrderApi()
+
+    monkeypatch.setattr(
+        "app.services.payment_service.get_razorpay_client", lambda: _FakeClient()
+    )
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", "rzp_test_e2e")
+    monkeypatch.setattr(settings, "RAZORPAY_WEBHOOK_SECRET", "test_webhook_secret")
+
+    gw_resp = client.post(
+        f"/businesses/{business.id}/payments/{payment_id}/razorpay-order",
+        headers=auth_headers(owner),
+    )
+    assert gw_resp.status_code == 200
+
+    # ---------------------------------------------------------
+    # 4. Capture payment via signed webhook
+    # ---------------------------------------------------------
+    pay_payload = {
+        "event": "payment.captured",
+        "payload": {
+            "payment": {
+                "entity": {
+                    "id": "pay_e2e_1",
+                    "order_id": "order_e2e_1",
+                    "amount": 100000,
+                    "currency": "INR",
+                    "status": "captured",
+                    "method": "upi",
+                }
+            }
+        },
+    }
+    pay_body = json.dumps(pay_payload).encode("utf-8")
+    pay_sig = hmac.new(
+        b"test_webhook_secret", pay_body, hashlib.sha256
+    ).hexdigest()
+    pay_wh_resp = client.post(
+        "/webhooks/razorpay",
+        content=pay_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": pay_sig,
+            "x-razorpay-event-id": "evt_e2e_payment_captured",
+        },
+    )
+    assert pay_wh_resp.status_code == 200
+
+    # ---------------------------------------------------------
+    # 5. Confirm and move order to processing
+    # ---------------------------------------------------------
+    for next_status in ("confirmed", "processing"):
+        st_resp = client.patch(
+            f"/businesses/{business.id}/orders/{order_id}/status",
+            json={"status": next_status},
+            headers=auth_headers(owner),
+        )
+        assert st_resp.status_code == 200
+
+    # ---------------------------------------------------------
+    # 6. Create shipment and deliver all 2 units
+    # ---------------------------------------------------------
+    ship_resp = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/shipments",
+        json={
+            "carrier_name": "Delhivery",
+            "tracking_number": "TRK-E2E-1",
+            "items": [{"order_item_id": order_item_id, "quantity": 2}],
+        },
+        headers=auth_headers(owner),
+    )
+    assert ship_resp.status_code == 201
+    shipment_data = ship_resp.json()
+    shipment_id = shipment_data["id"]
+    shipment_item_id = shipment_data["items"][0]["id"]
+
+    for ship_status in (
+        "ready_to_ship",
+        "shipped",
+        "in_transit",
+        "out_for_delivery",
+        "delivered",
+    ):
+        ss_resp = client.patch(
+            f"/businesses/{business.id}/shipments/{shipment_id}/status",
+            json={"status": ship_status},
+            headers=auth_headers(owner),
+        )
+        assert ss_resp.status_code == 200
+
+    assert (
+        client.patch(
+            f"/businesses/{business.id}/orders/{order_id}/status",
+            json={"status": "delivered"},
+            headers=auth_headers(owner),
+        ).status_code
+        == 200
+    )
+
+    db_session.refresh(inventory)
+    assert inventory.quantity_on_hand == 8
+    assert inventory.reserved_quantity == 0
+
+    # ---------------------------------------------------------
+    # 7-11. Return lifecycle: create -> approve -> receive -> inspect -> complete
+    # ---------------------------------------------------------
+    ret_resp = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/returns",
+        json={
+            "reason": "Returning 1 of 2 items",
+            "items": [{"shipment_item_id": shipment_item_id, "quantity": 1}],
+        },
+        headers=auth_headers(owner),
+    )
+    assert ret_resp.status_code == 201
+    ret_data = ret_resp.json()
+    return_id = ret_data["id"]
+    return_item_id = ret_data["items"][0]["id"]
+
+    assert (
+        client.patch(
+            f"/businesses/{business.id}/returns/{return_id}/approve",
+            json={"decision_notes": "Approved"},
+            headers=auth_headers(owner),
+        ).status_code
+        == 200
+    )
+
+    for ret_status in ("pickup_scheduled", "picked_up", "received"):
+        assert (
+            client.patch(
+                f"/businesses/{business.id}/returns/{return_id}/status",
+                json={"status": ret_status},
+                headers=auth_headers(owner),
+            ).status_code
+            == 200
+        )
+
+    assert (
+        client.patch(
+            f"/businesses/{business.id}/returns/{return_id}/inspect",
+            json={
+                "items": [
+                    {
+                        "return_item_id": return_item_id,
+                        "item_condition": "good",
+                        "restock_quantity": 1,
+                        "inspection_notes": "Good condition",
+                    }
+                ],
+                "notes": "Inspected",
+            },
+            headers=auth_headers(owner),
+        ).status_code
+        == 200
+    )
+
+    assert (
+        client.post(
+            f"/businesses/{business.id}/returns/{return_id}/complete",
+            headers=auth_headers(owner),
+        ).status_code
+        == 200
+    )
+
+    db_session.refresh(inventory)
+    assert inventory.quantity_on_hand == 9
+
+    # ---------------------------------------------------------
+    # 12. Initiate return refund (500.00 INR) with mocked Razorpay
+    # ---------------------------------------------------------
+    monkeypatch.setattr(
+        "app.services.refund_service.create_razorpay_refund",
+        lambda **kwargs: {
+            "id": "rfnd_e2e_1",
+            "payment_id": "pay_e2e_1",
+            "amount": 50000,
+            "currency": "INR",
+            "status": "pending",
+            "speed_processed": "normal",
+        },
+    )
+
+    refund_resp = client.post(
+        f"/businesses/{business.id}/returns/{return_id}/refund",
+        headers=auth_headers(owner),
+    )
+    assert refund_resp.status_code == 200
+    refund_id = uuid.UUID(refund_resp.json()["refunds"][0]["id"])
+
+    # ---------------------------------------------------------
+    # 13. Process refund.processed webhook
+    # ---------------------------------------------------------
+    refund_payload = {
+        "event": "refund.processed",
+        "payload": {
+            "refund": {
+                "entity": {
+                    "id": "rfnd_e2e_1",
+                    "payment_id": "pay_e2e_1",
+                    "amount": 50000,
+                    "currency": "INR",
+                    "status": "processed",
+                    "speed_processed": "normal",
+                }
+            }
+        },
+    }
+    refund_body = json.dumps(refund_payload).encode("utf-8")
+    refund_signature = hmac.new(
+        b"test_webhook_secret",
+        refund_body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    webhook_resp = client.post(
+        "/webhooks/razorpay",
+        content=refund_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": refund_signature,
+            "x-razorpay-event-id": "evt_e2e_refund_processed",
+        },
+    )
+    assert webhook_resp.status_code == 200
+
+    # ---------------------------------------------------------
+    # 14. Verify final state
+    # ---------------------------------------------------------
+    db_session.expire_all()
+    refund = db_session.get(Refund, refund_id)
+    payment = db_session.get(Payment, payment_id)
+    order = db_session.get(Order, order_id)
+
+    assert refund.status == "processed"
+    assert payment.status == "partially_refunded"
+    assert order.payment_status == "partially_refunded"
+    # A refund must not change the operational order lifecycle.
+    assert order.status == "delivered"

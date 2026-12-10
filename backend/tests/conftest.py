@@ -13,7 +13,6 @@ from sqlalchemy.pool import StaticPool
 import app.models  # noqa: F401 - register all SQLAlchemy models on Base.metadata
 from app.core.jwt import create_access_token
 from app.core.security import hash_password
-from decimal import Decimal
 from app.database.base import Base
 from app.database.dependencies import get_db
 from app.main import app as fastapi_app
@@ -25,7 +24,6 @@ from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
 from app.models.user import User
-from app.models.product_variant import ProductVariant
 
 @compiles(PG_UUID, "sqlite")
 def _compile_pg_uuid_sqlite(type_, compiler, **kw):
@@ -289,36 +287,3 @@ def create_customer(db_session: Session):
         return customer
 
     return _create_customer
-
-
-@pytest.fixture()
-def create_variant(db_session: Session):
-
-    def _create_variant(
-        *,
-        product: Product,
-        name: str = "Medium",
-        sku: str | None = None,
-        price: Decimal = Decimal("499.00"),
-        compare_at_price: Decimal | None = None,
-        attributes: dict | None = None,
-        status: str = "active",
-    ) -> ProductVariant:
-
-        variant = ProductVariant(
-            product_id=product.id,
-            name=name,
-            sku=sku or f"SKU-{uuid.uuid4().hex[:8].upper()}",
-            price=price,
-            compare_at_price=compare_at_price,
-            attributes=attributes or {},
-            status=status,
-        )
-
-        db_session.add(variant)
-        db_session.commit()
-        db_session.refresh(variant)
-
-        return variant
-
-    return _create_variant
