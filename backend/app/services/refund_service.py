@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from decimal import Decimal
@@ -8,7 +9,16 @@ from app.models.payment import Payment
 from app.models.refund import Refund
 from app.schemas.refund import RefundCreate
 
+from app.models.order import Order
+from app.models.order_item import OrderItem
+from app.models.returns import Return, ReturnItem
+from app.models.shipment import ShipmentItem
+
 from app.services.payment_gateway import create_razorpay_refund, fetch_razorpay_refund
+from app.services.order_payment_service import recalculate_order_payment_status
+from app.services.payment_webhook_service import recalculate_payment_refund_status
+
+logger = logging.getLogger(__name__)
 
 
 ACTIVE_REFUND_STATUSES = {"pending", "processing"}
@@ -151,89 +161,222 @@ def submit_refund_to_razorpay(
     refund_id: uuid.UUID,
 ) -> Refund:
 
-    refund = db.execute(
-        select(Refund)
+    # --------------------------------------------------
+    # 1. Read identifiers without acquiring locks.
+    # --------------------------------------------------
+
+    refund_hint = db.execute(
+        select(
+            Refund.id,
+            Refund.payment_id,
+            Payment.order_id,
+        )
         .join(Payment, Refund.payment_id == Payment.id)
         .where(
             Refund.id == refund_id,
             Payment.business_id == business_id,
         )
-        .with_for_update()
-    ).scalar_one_or_none()
+    ).one_or_none()
 
-    if not refund:
+    if not refund_hint:
         raise ValueError("Refund not found")
 
-    if refund.provider != "razorpay":
-        raise ValueError("Unsupported refund provider")
+    payment_id = refund_hint.payment_id
+    order_id = refund_hint.order_id
 
-    if refund.status != "pending":
-        raise ValueError(
-            "Only pending refunds can be submitted"
-        )
+    db.rollback()
 
-    payment = db.execute(
-        select(Payment)
-        .where(Payment.id == refund.payment_id)
-    ).scalar_one()
+    # --------------------------------------------------
+    # 2. Lock records in standard order.
+    # Order -> Payment -> Refund
+    # --------------------------------------------------
 
-    if not payment.provider_payment_id:
-        raise ValueError("Gateway payment ID is missing")
+    try:
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == order_id,
+                Order.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
 
-    # Mark as processing before making the external API call.
-    refund.status = "processing"
+        if not order:
+            raise ValueError("Associated order not found")
 
-    db.commit()
-    db.refresh(refund)
+        payment = db.execute(
+            select(Payment)
+            .where(
+                Payment.id == payment_id,
+                Payment.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
 
-    amount_in_paise = int(refund.amount * 100)
+        if not payment:
+            raise ValueError("Associated payment not found")
+
+        refund = db.execute(
+            select(Refund)
+            .where(
+                Refund.id == refund_id,
+                Refund.payment_id == payment.id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not refund:
+            raise ValueError("Refund not found")
+
+        if refund.provider != "razorpay":
+            raise ValueError("Unsupported refund provider")
+
+        if refund.status != "pending":
+            raise ValueError("Only pending refunds can be submitted")
+
+        if not payment.provider_payment_id:
+            raise ValueError("Gateway payment ID is missing")
+
+        # Mark processing before external API call.
+        refund.status = "processing"
+
+        # Preserve the values needed after the transaction.
+        gateway_payment_id = payment.provider_payment_id
+        amount_in_paise = int(refund.amount * 100)
+        refund_number = refund.refund_number
+        refund_speed = refund.speed_requested
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # --------------------------------------------------
+    # 3. Make external API call outside the transaction.
+    # --------------------------------------------------
 
     try:
         gateway_response = create_razorpay_refund(
-            payment_id=payment.provider_payment_id,
+            payment_id=gateway_payment_id,
             amount=amount_in_paise,
-            refund_number=refund.refund_number,
-            speed=refund.speed_requested,
+            refund_number=refund_number,
+            speed=refund_speed,
         )
 
     except Exception:
-        # Do not mark the refund as failed automatically.
-        # A network timeout could mean Razorpay received the request
-        # but our application did not receive its response.
-        # Keep it processing for reconciliation.
+        # Keep processing for reconciliation.
         raise
 
-    # Save the response from Razorpay.
-    refund.provider_refund_id = gateway_response["id"]
+    # --------------------------------------------------
+    # 4. Validate gateway response.
+    # --------------------------------------------------
 
-    refund.status = gateway_response.get(
-        "status",
-        "pending",
-    )
+    gateway_refund_id = gateway_response.get("id")
+    gateway_status = gateway_response.get("status")
 
-    refund.speed_requested = gateway_response.get(
-        "speed_requested",
-        refund.speed_requested,
-    )
+    if not gateway_refund_id:
+        raise ValueError("Gateway refund ID is missing")
 
-    refund.speed_processed = gateway_response.get(
-        "speed_processed"
-    )
+    if gateway_status not in {"pending", "processed", "failed"}:
+        raise ValueError("Invalid gateway refund status")
 
-    refund.gateway_response = {
-        "id": gateway_response.get("id"),
-        "status": gateway_response.get("status"),
-        "amount": gateway_response.get("amount"),
-        "currency": gateway_response.get("currency"),
-        "payment_id": gateway_response.get("payment_id"),
-        "speed_requested": gateway_response.get("speed_requested"),
-        "speed_processed": gateway_response.get("speed_processed"),
-    }
+    if gateway_response.get("payment_id") != gateway_payment_id:
+        raise ValueError("Gateway payment ID mismatch")
 
-    db.commit()
-    db.refresh(refund)
+    if int(gateway_response.get("amount", -1)) != amount_in_paise:
+        raise ValueError("Gateway refund amount mismatch")
 
-    return refund
+    if gateway_response.get("currency") != payment.currency:
+        raise ValueError("Gateway refund currency mismatch")
+
+    # --------------------------------------------------
+    # 5. Reacquire locks after the API call.
+    # A webhook may have updated these records meanwhile.
+    # --------------------------------------------------
+
+    try:
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == order_id,
+                Order.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Associated order not found")
+
+        payment = db.execute(
+            select(Payment)
+            .where(
+                Payment.id == payment_id,
+                Payment.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not payment:
+            raise ValueError("Associated payment not found")
+
+        refund = db.execute(
+            select(Refund)
+            .where(
+                Refund.id == refund_id,
+                Refund.payment_id == payment.id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not refund:
+            raise ValueError("Refund not found")
+
+        # Ensure the gateway refund ID hasn't changed.
+        if (
+            refund.provider_refund_id
+            and refund.provider_refund_id != gateway_refund_id
+        ):
+            raise ValueError("Refund ID mismatch")
+
+        refund.provider_refund_id = gateway_refund_id
+
+        # Never overwrite a terminal state established by a webhook.
+        if refund.status not in {"processed", "failed"}:
+
+            refund.status = gateway_status
+
+            refund.speed_requested = gateway_response.get(
+                "speed_requested",
+                refund.speed_requested,
+            )
+
+            refund.speed_processed = gateway_response.get(
+                "speed_processed"
+            )
+
+        refund.gateway_response = {
+            "id": gateway_refund_id,
+            "status": gateway_response.get("status"),
+            "amount": gateway_response.get("amount"),
+            "currency": gateway_response.get("currency"),
+            "payment_id": gateway_response.get("payment_id"),
+            "speed_requested": gateway_response.get("speed_requested"),
+            "speed_processed": gateway_response.get("speed_processed"),
+        }
+
+        # Recalculate associated payment and order.
+        recalculate_payment_refund_status(db, payment)
+        recalculate_order_payment_status(db, order)
+
+        db.commit()
+        db.refresh(refund)
+
+        return refund
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def sync_refund_status(
@@ -242,35 +385,50 @@ def sync_refund_status(
     refund_id: uuid.UUID,
 ) -> Refund:
 
-    # First read the refund without holding a database lock
-    # while making an external API request.
-    refund = db.execute(
-        select(Refund)
+    # --------------------------------------------------
+    # 1. Read identifiers without acquiring row locks.
+    # --------------------------------------------------
+
+    refund_hint = db.execute(
+        select(
+            Refund.id,
+            Refund.payment_id,
+            Refund.provider_refund_id,
+            Payment.order_id,
+        )
         .join(Payment, Refund.payment_id == Payment.id)
         .where(
             Refund.id == refund_id,
             Payment.business_id == business_id,
         )
-    ).scalar_one_or_none()
+    ).one_or_none()
 
-    if not refund:
+    if not refund_hint:
         raise ValueError("Refund not found")
 
-    if not refund.provider_refund_id:
+    gateway_refund_id = refund_hint.provider_refund_id
+
+    if not gateway_refund_id:
         raise ValueError("Razorpay refund ID is missing")
 
-    gateway_refund_id = refund.provider_refund_id
+    payment_id = refund_hint.payment_id
+    order_id = refund_hint.order_id
 
-    # External API call happens outside the DB transaction.
+    # End the read transaction before making the API request.
+    db.rollback()
+
+    # --------------------------------------------------
+    # 2. Fetch refund status outside the DB transaction.
+    # --------------------------------------------------
+
     gateway_response = fetch_razorpay_refund(
         gateway_refund_id
     )
 
-    # Validate that the gateway returned the expected refund.
     if gateway_response.get("id") != gateway_refund_id:
         raise ValueError("Gateway refund ID mismatch")
 
-    if gateway_response.get("payment_id") is None:
+    if not gateway_response.get("payment_id"):
         raise ValueError("Gateway payment ID is missing")
 
     gateway_status = gateway_response.get("status")
@@ -279,56 +437,90 @@ def sync_refund_status(
         raise ValueError("Unknown refund status from gateway")
 
     try:
-        # Lock refund and payment before updating internal records.
-        locked_refund = db.execute(
-            select(Refund)
-            .where(Refund.id == refund_id)
+        # --------------------------------------------------
+        # 3. Acquire locks in standard order:
+        # Order -> Payment -> Refund
+        # --------------------------------------------------
+
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == order_id,
+                Order.business_id == business_id,
+            )
             .with_for_update()
         ).scalar_one_or_none()
 
-        if not locked_refund:
-            raise ValueError("Refund not found")
+        if not order:
+            raise ValueError("Associated order not found")
 
         payment = db.execute(
             select(Payment)
-            .where(Payment.id == locked_refund.payment_id)
+            .where(
+                Payment.id == payment_id,
+                Payment.business_id == business_id,
+            )
             .with_for_update()
-        ).scalar_one()
+        ).scalar_one_or_none()
 
-        if locked_refund.provider_refund_id != gateway_refund_id:
+        if not payment:
+            raise ValueError("Associated payment not found")
+
+        refund = db.execute(
+            select(Refund)
+            .where(
+                Refund.id == refund_id,
+                Refund.payment_id == payment.id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not refund:
+            raise ValueError("Refund not found")
+
+        # --------------------------------------------------
+        # 4. Revalidate gateway response against locked data.
+        # --------------------------------------------------
+
+        if refund.provider_refund_id != gateway_refund_id:
             raise ValueError("Refund reference changed")
+
+        if payment.order_id != order.id:
+            raise ValueError("Payment order mismatch")
 
         if gateway_response.get("payment_id") != payment.provider_payment_id:
             raise ValueError("Gateway payment does not match internal payment")
 
         if int(gateway_response.get("amount", -1)) != int(
-            locked_refund.amount * 100
+            refund.amount * 100
         ):
             raise ValueError("Refund amount mismatch")
 
-        if gateway_response.get("currency") != locked_refund.currency:
+        if gateway_response.get("currency") != refund.currency:
             raise ValueError("Refund currency mismatch")
 
-        # Do not allow a terminal state to move backwards.
-        if locked_refund.status in {"processed", "failed"}:
-            if locked_refund.status != gateway_status:
+        # --------------------------------------------------
+        # 5. Protect terminal refund states.
+        # --------------------------------------------------
+
+        if refund.status in {"processed", "failed"}:
+            if refund.status != gateway_status:
                 raise ValueError(
                     "Refund has already reached a different terminal status"
                 )
 
-        locked_refund.status = gateway_status
+        refund.status = gateway_status
 
-        locked_refund.speed_requested = gateway_response.get(
+        refund.speed_requested = gateway_response.get(
             "speed_requested",
-            locked_refund.speed_requested,
+            refund.speed_requested,
         )
 
-        locked_refund.speed_processed = gateway_response.get(
+        refund.speed_processed = gateway_response.get(
             "speed_processed"
         )
 
-        # Store only useful response fields.
-        locked_refund.gateway_response = {
+        refund.gateway_response = {
             "id": gateway_response.get("id"),
             "status": gateway_status,
             "amount": gateway_response.get("amount"),
@@ -339,9 +531,12 @@ def sync_refund_status(
             "acquirer_data": gateway_response.get("acquirer_data"),
         }
 
+        # --------------------------------------------------
+        # 6. Recalculate payment status.
+        # --------------------------------------------------
+
         db.flush()
 
-        # Calculate the total successfully refunded amount.
         processed_amount = db.execute(
             select(
                 func.coalesce(
@@ -365,11 +560,210 @@ def sync_refund_status(
         else:
             payment.status = "captured"
 
-        db.commit()
-        db.refresh(locked_refund)
+        # --------------------------------------------------
+        # 7. Recalculate order payment status.
+        # --------------------------------------------------
 
-        return locked_refund
+        recalculate_order_payment_status(db, order)
+
+        db.commit()
+        db.refresh(refund)
+
+        return refund
 
     except Exception:
         db.rollback()
         raise
+    
+    
+def initiate_return_refund(
+    db: Session,
+    business_id: uuid.UUID,
+    return_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
+) -> list[Refund]:
+
+    refund_ids = []
+
+    try:
+        # 1. Find the return and lock its order.
+        return_request = db.execute(
+            select(Return).where(
+                Return.id == return_id,
+                Return.business_id == business_id,
+            )
+        ).scalar_one_or_none()
+
+        if not return_request:
+            raise ValueError("Return request not found")
+
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == return_request.order_id,
+                Order.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Order not found")
+
+        # 2. Lock the return.
+        return_request = db.execute(
+            select(Return)
+            .where(
+                Return.id == return_id,
+                Return.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one()
+
+        if return_request.status != "completed":
+            raise ValueError(
+                "Refunds can only be initiated for completed returns"
+            )
+
+        # 3. Prevent duplicate refund creation.
+        existing_refunds = db.execute(
+            select(Refund.id).where(
+                Refund.return_id == return_id
+            )
+        ).scalars().all()
+
+        if existing_refunds:
+            raise ValueError(
+                "Refunds have already been initiated for this return"
+            )
+
+        # 4. Calculate the refund amount.
+        return_items = db.execute(
+            select(ReturnItem, OrderItem)
+            .join(
+                ShipmentItem,
+                ShipmentItem.id == ReturnItem.shipment_item_id,
+            )
+            .join(
+                OrderItem,
+                OrderItem.id == ShipmentItem.order_item_id,
+            )
+            .where(ReturnItem.return_id == return_id)
+        ).all()
+
+        refund_amount = Decimal("0.00")
+
+        for return_item, order_item in return_items:
+            refund_amount += (
+                Decimal(str(order_item.unit_price))
+                * return_item.quantity
+            )
+
+        refund_amount = refund_amount.quantize(Decimal("0.01"))
+
+        if refund_amount <= 0:
+            raise ValueError("No refundable amount found")
+
+        # 5. Lock eligible payments in a consistent order.
+        payments = db.execute(
+            select(Payment)
+            .where(
+                Payment.order_id == order.id,
+                Payment.business_id == business_id,
+                Payment.provider == "razorpay",
+                Payment.status.in_(
+                    REFUNDABLE_PAYMENT_STATUSES
+                ),
+            )
+            .order_by(Payment.id)
+            .with_for_update()
+        ).scalars().all()
+
+        remaining_amount = refund_amount
+
+        # 6. Allocate the refund across available payment balances.
+        for payment in payments:
+
+            if remaining_amount <= 0:
+                break
+
+            reserved_amount = db.execute(
+                select(
+                    func.coalesce(
+                        func.sum(Refund.amount),
+                        0,
+                    )
+                ).where(
+                    Refund.payment_id == payment.id,
+                    Refund.status.in_(
+                        ACTIVE_REFUND_STATUSES | {"processed"}
+                    ),
+                )
+            ).scalar_one()
+
+            refundable_balance = (
+                Decimal(str(payment.amount))
+                - Decimal(str(reserved_amount))
+            )
+
+            if refundable_balance <= 0:
+                continue
+
+            allocation = min(
+                remaining_amount,
+                refundable_balance,
+            )
+
+            refund = _create_refund_record(
+                db=db,
+                payment=payment,
+                refund_data=RefundCreate(
+                    amount=allocation,
+                    reason=f"Return {return_request.return_number}",
+                    speed_requested="normal",
+                ),
+                user_id=user_id,
+            )
+
+            refund.return_id = return_id
+
+            db.flush()
+
+            refund_ids.append(refund.id)
+            remaining_amount -= allocation
+
+        if remaining_amount > 0:
+            raise ValueError(
+                f"Insufficient refundable payment balance. "
+                f"Remaining amount: {remaining_amount}"
+            )
+
+        # 7. Commit all refund records together.
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # 8. Submit refunds after committing.
+    for refund_id in refund_ids:
+        try:
+            submit_refund_to_razorpay(
+                db=db,
+                business_id=business_id,
+                refund_id=refund_id,
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to submit refund %s to Razorpay",
+                refund_id,
+            )
+            db.rollback()
+
+    # Return every persisted refund associated with this return,
+    # regardless of whether Razorpay submission succeeded.
+    return db.execute(
+        select(Refund)
+        .where(Refund.return_id == return_id)
+        .order_by(Refund.created_at)
+    ).scalars().all()

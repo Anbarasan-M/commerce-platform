@@ -1,0 +1,512 @@
+import uuid
+
+from sqlalchemy import select, func
+from sqlalchemy.orm import Session, selectinload
+
+from app.models.order import Order
+from app.models.order_item import OrderItem
+from app.models.shipment import (
+    Shipment,
+    ShipmentItem,
+    ShipmentTrackingEvent,
+)
+
+from app.schemas.shipment import ShipmentCreate
+
+from datetime import datetime, timezone
+
+from app.models.inventory import Inventory
+from app.models.inventory_movement import InventoryMovement
+
+
+
+SHIPMENT_STATUS_TRANSITIONS = {
+    "pending": {"ready_to_ship", "cancelled"},
+    "ready_to_ship": {"shipped", "cancelled"},
+    "shipped": {"in_transit"},
+    "in_transit": {"out_for_delivery"},
+    "out_for_delivery": {"delivered", "delivery_failed"},
+    "delivery_failed": {"out_for_delivery", "returned"},
+    "delivered": set(),
+    "returned": set(),
+    "cancelled": set(),
+}
+
+
+def generate_shipment_number():
+    return f"SHP-{uuid.uuid4().hex[:12].upper()}"
+
+
+def create_shipment(
+    db: Session,
+    business_id: uuid.UUID,
+    order_id: uuid.UUID,
+    shipment_data: ShipmentCreate,
+):
+    try:
+        # 1. Lock the order.
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == order_id,
+                Order.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Order not found")
+
+        # 2. Validate order status.
+        if order.status != "processing":
+            raise ValueError(
+                "Shipments can only be created for orders "
+                "in processing status"
+            )
+
+        # 3. Prevent duplicate order items in the request.
+        requested_item_ids = [
+            item.order_item_id
+            for item in shipment_data.items
+        ]
+
+        if len(requested_item_ids) != len(set(requested_item_ids)):
+            raise ValueError(
+                "Duplicate order items are not allowed"
+            )
+
+        # 4. Fetch and lock order items.
+        order_items = db.execute(
+            select(OrderItem)
+            .where(
+                OrderItem.order_id == order.id,
+                OrderItem.id.in_(requested_item_ids),
+            )
+            .with_for_update()
+        ).scalars().all()
+
+        if len(order_items) != len(requested_item_ids):
+            raise ValueError(
+                "One or more order items do not belong to this order"
+            )
+
+        order_items_by_id = {
+            item.id: item
+            for item in order_items
+        }
+
+        # 5. Validate quantities against previous shipments.
+        for requested_item in shipment_data.items:
+
+            order_item = order_items_by_id[
+                requested_item.order_item_id
+            ]
+
+            already_allocated = db.execute(
+                select(
+                    func.coalesce(
+                        func.sum(ShipmentItem.quantity),
+                        0,
+                    )
+                )
+                .join(
+                    Shipment,
+                    Shipment.id == ShipmentItem.shipment_id,
+                )
+                .where(
+                    ShipmentItem.order_item_id == order_item.id,
+                    Shipment.status != "cancelled",
+                )
+            ).scalar_one()
+
+            remaining_quantity = (
+                order_item.quantity - already_allocated
+            )
+
+            if requested_item.quantity > remaining_quantity:
+                raise ValueError(
+                    f"Cannot allocate {requested_item.quantity} "
+                    f"units of {order_item.product_name}. "
+                    f"Only {remaining_quantity} units remain."
+                )
+
+        # 6. Create shipment.
+        shipment = Shipment(
+            business_id=business_id,
+            order_id=order.id,
+            shipment_number=generate_shipment_number(),
+            carrier=shipment_data.carrier,
+            shipping_method=shipment_data.shipping_method,
+            tracking_number=shipment_data.tracking_number,
+            status="pending",
+            shipping_address=order.shipping_address,
+            estimated_delivery_at=(
+                shipment_data.estimated_delivery_at
+            ),
+        )
+
+        db.add(shipment)
+        db.flush()
+
+        # 7. Create shipment items.
+        for requested_item in shipment_data.items:
+
+            shipment_item = ShipmentItem(
+                shipment_id=shipment.id,
+                order_item_id=requested_item.order_item_id,
+                quantity=requested_item.quantity,
+            )
+
+            db.add(shipment_item)
+
+        # 8. Create initial tracking event.
+        tracking_event = ShipmentTrackingEvent(
+            shipment_id=shipment.id,
+            status="pending",
+            description="Shipment created",
+        )
+
+        db.add(tracking_event)
+
+        # 9. Commit everything together.
+        db.commit()
+
+        db.refresh(shipment)
+
+        return shipment
+
+    except Exception:
+        db.rollback()
+        raise
+    
+    
+def update_shipment_status(
+    db: Session,
+    business_id: uuid.UUID,
+    shipment_id: uuid.UUID,
+    new_status: str,
+    description: str | None = None,
+    location: str | None = None,
+):
+    try:
+        # 1. Find shipment to identify its order.
+        shipment = db.execute(
+            select(Shipment).where(
+                Shipment.id == shipment_id,
+                Shipment.business_id == business_id,
+            )
+        ).scalar_one_or_none()
+
+        if not shipment:
+            raise ValueError("Shipment not found")
+
+        # 2. Lock the order first.
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == shipment.order_id,
+                Order.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Order not found")
+
+        # 3. Lock and reload shipment.
+        shipment = db.execute(
+            select(Shipment)
+            .where(Shipment.id == shipment_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        current_status = shipment.status
+
+        allowed_statuses = SHIPMENT_STATUS_TRANSITIONS.get(
+            current_status,
+            set(),
+        )
+
+        if new_status not in allowed_statuses:
+            raise ValueError(
+                f"Cannot change shipment status from "
+                f"{current_status} to {new_status}"
+            )
+
+        # 4. Handle inventory when shipment leaves the warehouse.
+        if new_status == "shipped":
+
+            shipment_items = db.execute(
+                select(ShipmentItem)
+                .where(ShipmentItem.shipment_id == shipment.id)
+                .order_by(ShipmentItem.order_item_id)
+            ).scalars().all()
+
+            if not shipment_items:
+                raise ValueError("Shipment contains no items")
+
+            # Retrieve corresponding order items.
+            order_item_ids = [
+                item.order_item_id for item in shipment_items
+            ]
+
+            order_items = db.execute(
+                select(OrderItem)
+                .where(OrderItem.id.in_(order_item_ids))
+            ).scalars().all()
+
+            order_items_by_id = {
+                item.id: item for item in order_items
+            }
+
+            for shipment_item in shipment_items:
+
+                order_item = order_items_by_id.get(
+                    shipment_item.order_item_id
+                )
+
+                if not order_item or order_item.order_id != order.id:
+                    raise ValueError(
+                        "Invalid order item in shipment"
+                    )
+
+                if order_item.variant_id is None:
+                    raise ValueError(
+                        f"Product variant unavailable for "
+                        f"{order_item.product_name}"
+                    )
+
+                inventory = db.execute(
+                    select(Inventory)
+                    .where(
+                        Inventory.variant_id == order_item.variant_id
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+
+                if not inventory:
+                    raise ValueError(
+                        f"Inventory not found for "
+                        f"{order_item.product_name}"
+                    )
+
+                if inventory.reserved_quantity < shipment_item.quantity:
+                    raise ValueError(
+                        "Insufficient reserved inventory"
+                    )
+
+                if inventory.quantity_on_hand < shipment_item.quantity:
+                    raise ValueError(
+                        "Insufficient physical inventory"
+                    )
+
+                inventory.quantity_on_hand -= shipment_item.quantity
+                inventory.reserved_quantity -= shipment_item.quantity
+
+                db.add(
+                    InventoryMovement(
+                        inventory_id=inventory.id,
+                        movement_type="sale",
+                        quantity_change=-shipment_item.quantity,
+                        quantity_after=inventory.quantity_on_hand,
+                        reason=(
+                            f"Shipment {shipment.shipment_number} shipped"
+                        ),
+                    )
+                )
+
+            shipment.shipped_at = datetime.now(timezone.utc)
+
+        # 5. Update delivery timestamp.
+        if new_status == "delivered":
+            shipment.delivered_at = datetime.now(timezone.utc)
+
+        # 6. Update shipment status.
+        shipment.status = new_status
+
+        # 7. Record tracking event.
+        db.add(
+            ShipmentTrackingEvent(
+                shipment_id=shipment.id,
+                status=new_status,
+                description=description,
+                location=location,
+            )
+        )
+
+        # 8. Update order status if all quantities are shipped.
+        if new_status == "shipped":
+
+            order_items = db.execute(
+                select(OrderItem)
+                .where(OrderItem.order_id == order.id)
+            ).scalars().all()
+
+            all_shipped = True
+
+            for order_item in order_items:
+
+                shipped_quantity = db.execute(
+                    select(
+                        func.coalesce(
+                            func.sum(ShipmentItem.quantity),
+                            0,
+                        )
+                    )
+                    .join(
+                        Shipment,
+                        Shipment.id == ShipmentItem.shipment_id,
+                    )
+                    .where(
+                        ShipmentItem.order_item_id == order_item.id,
+                        Shipment.status != "cancelled",
+                    )
+                ).scalar_one()
+
+                if shipped_quantity < order_item.quantity:
+                    all_shipped = False
+                    break
+
+            if all_shipped:
+                order.status = "shipped"
+
+        db.commit()
+
+        db.refresh(shipment)
+
+        return shipment
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+
+def get_order_shipments(
+    db: Session,
+    business_id: uuid.UUID,
+    order_id: uuid.UUID,
+):
+    order = db.execute(
+        select(Order).where(
+            Order.id == order_id,
+            Order.business_id == business_id,
+        )
+    ).scalar_one_or_none()
+
+    if not order:
+        raise ValueError("Order not found")
+
+    shipments = db.execute(
+        select(Shipment)
+        .where(
+            Shipment.order_id == order_id,
+            Shipment.business_id == business_id,
+        )
+        .options(
+            selectinload(Shipment.items)
+        )
+        .order_by(Shipment.created_at.desc())
+    ).scalars().all()
+
+    return shipments
+
+
+def get_shipment_by_id(
+    db: Session,
+    business_id: uuid.UUID,
+    shipment_id: uuid.UUID,
+):
+    shipment = db.execute(
+        select(Shipment)
+        .where(
+            Shipment.id == shipment_id,
+            Shipment.business_id == business_id,
+        )
+        .options(
+            selectinload(Shipment.items),
+            selectinload(Shipment.tracking_events),
+        )
+    ).scalar_one_or_none()
+
+    if not shipment:
+        raise ValueError("Shipment not found")
+
+    return shipment
+
+
+def get_shipment_tracking(
+    db: Session,
+    business_id: uuid.UUID,
+    shipment_id: uuid.UUID,
+):
+    shipment = db.execute(
+        select(Shipment).where(
+            Shipment.id == shipment_id,
+            Shipment.business_id == business_id,
+        )
+    ).scalar_one_or_none()
+
+    if not shipment:
+        raise ValueError("Shipment not found")
+
+    tracking_events = db.execute(
+        select(ShipmentTrackingEvent)
+        .where(
+            ShipmentTrackingEvent.shipment_id == shipment_id
+        )
+        .order_by(
+            ShipmentTrackingEvent.event_time.asc()
+        )
+    ).scalars().all()
+
+    return tracking_events
+
+
+
+def cancel_shipment(
+    db: Session,
+    business_id: uuid.UUID,
+    shipment_id: uuid.UUID,
+    reason: str,
+):
+    try:
+        # Lock shipment.
+        shipment = db.execute(
+            select(Shipment)
+            .where(
+                Shipment.id == shipment_id,
+                Shipment.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not shipment:
+            raise ValueError("Shipment not found")
+
+        # Only unshipped shipments can be cancelled.
+        if shipment.status not in {"pending", "ready_to_ship"}:
+            raise ValueError(
+                "Only pending or ready-to-ship shipments "
+                "can be cancelled"
+            )
+
+        shipment.status = "cancelled"
+
+        # Record tracking event.
+        db.add(
+            ShipmentTrackingEvent(
+                shipment_id=shipment.id,
+                status="cancelled",
+                description=reason,
+            )
+        )
+
+        db.commit()
+        db.refresh(shipment)
+
+        return shipment
+
+    except Exception:
+        db.rollback()
+        raise

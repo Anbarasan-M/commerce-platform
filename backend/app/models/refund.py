@@ -40,6 +40,12 @@ class Refund(Base):
         nullable=False,
     )
 
+    return_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("returns.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
     refund_number: Mapped[str] = mapped_column(
         String(50),
         unique=True,
@@ -129,6 +135,10 @@ class Refund(Base):
         Index(
             "ix_refunds_order_id",
             "order_id",
+        ),
+        Index(
+            "ix_refunds_return_id",
+            "return_id",
         ),
         Index(
             "ix_refunds_status",

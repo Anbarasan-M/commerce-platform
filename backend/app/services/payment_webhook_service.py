@@ -110,12 +110,32 @@ def process_razorpay_webhook(
         if not gateway_payment_id or not gateway_order_id:
             raise ValueError("Invalid payment entity in webhook")
 
-        payment = db.execute(
+        # First, locate the payment without acquiring a lock.
+        payment_hint = db.execute(
             select(Payment)
             .where(
                 Payment.provider == "razorpay",
                 Payment.provider_order_id == gateway_order_id,
             )
+        ).scalar_one_or_none()
+
+        if not payment_hint:
+            raise ValueError("Payment record not found")
+
+        # Lock the order first.
+        order = db.execute(
+            select(Order)
+            .where(Order.id == payment_hint.order_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Associated order not found")
+
+        # Then lock the payment.
+        payment = db.execute(
+            select(Payment)
+            .where(Payment.id == payment_hint.id)
             .with_for_update()
         ).scalar_one_or_none()
 
@@ -136,15 +156,6 @@ def process_razorpay_webhook(
 
         if payment_entity.get("currency") != payment.currency:
             raise ValueError("Payment currency mismatch")
-
-        order = db.execute(
-            select(Order)
-            .where(Order.id == payment.order_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not order:
-            raise ValueError("Associated order not found")
 
         gateway_status = payment_entity.get("status")
 
@@ -298,42 +309,66 @@ def process_refund_webhook(
     if gateway_status not in {"pending", "processed", "failed"}:
         raise ValueError("Invalid refund status")
 
-    # Locate our refund using Razorpay's refund ID.
-    refund = db.execute(
+    # Locate refund without acquiring a lock.
+    refund_hint = db.execute(
         select(Refund)
         .where(
             Refund.provider == "razorpay",
             Refund.provider_refund_id == gateway_refund_id,
         )
-        .with_for_update()
     ).scalar_one_or_none()
 
-    # The webhook can arrive before the API submission transaction
-    # stores the Razorpay refund ID. Try our internal receipt as fallback.
-    if refund is None:
+    # Fallback to internal refund receipt.
+    if refund_hint is None:
         receipt = refund_entity.get("receipt")
 
         if receipt:
-            refund = db.execute(
+            refund_hint = db.execute(
                 select(Refund)
                 .where(
                     Refund.provider == "razorpay",
                     Refund.refund_number == receipt,
                 )
-                .with_for_update()
             ).scalar_one_or_none()
 
-    if refund is None:
+    if refund_hint is None:
         raise ValueError("Refund record not found")
 
+    # Read payment to identify the associated order.
+    payment_hint = db.get(Payment, refund_hint.payment_id)
+
+    if payment_hint is None:
+        raise ValueError("Associated payment not found")
+
+    # 1. Lock Order.
+    order = db.execute(
+        select(Order)
+        .where(Order.id == payment_hint.order_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if order is None:
+        raise ValueError("Associated order not found")
+
+    # 2. Lock Payment.
     payment = db.execute(
         select(Payment)
-        .where(Payment.id == refund.payment_id)
+        .where(Payment.id == refund_hint.payment_id)
         .with_for_update()
     ).scalar_one_or_none()
 
     if payment is None:
         raise ValueError("Associated payment not found")
+
+    # 3. Lock Refund.
+    refund = db.execute(
+        select(Refund)
+        .where(Refund.id == refund_hint.id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if refund is None:
+        raise ValueError("Refund record not found")
 
     # Validate the gateway data against our database.
     if payment.provider_payment_id != gateway_payment_id:
@@ -367,16 +402,6 @@ def process_refund_webhook(
 
         # Ensure associated payment and order statuses remain consistent.
         recalculate_payment_refund_status(db, payment)
-
-        order = db.execute(
-            select(Order)
-            .where(Order.id == payment.order_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if order is None:
-            raise ValueError("Associated order not found")
-
         recalculate_order_payment_status(db, order)
 
         return {
@@ -413,16 +438,6 @@ def process_refund_webhook(
     refund.gateway_response = refund_entity
 
     recalculate_payment_refund_status(db, payment)
-    
-    order = db.execute(
-        select(Order)
-        .where(Order.id == payment.order_id)
-        .with_for_update()
-    ).scalar_one_or_none()
-
-    if order is None:
-        raise ValueError("Associated order not found")
-
     recalculate_order_payment_status(
         db,
         order,

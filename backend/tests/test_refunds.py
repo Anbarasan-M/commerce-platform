@@ -362,3 +362,134 @@ def test_sync_refund_partial_and_full_updates_payment_status(
     assert sync_2.status_code == 200
     db_session.refresh(payment)
     assert payment.status == "refunded"
+
+
+def test_sync_refund_recalculates_order_payment_status_and_handles_failure(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+    monkeypatch,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="SYNC-ORD-1", price=Decimal("599.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    order, payment = _seed_captured_payment(
+        client, db_session, business, store, variant, amount=Decimal("599.00")
+    )
+
+    ref_failed = Refund(
+        payment_id=payment.id,
+        order_id=order.id,
+        refund_number=f"REF-{uuid.uuid4().hex[:8].upper()}",
+        provider="razorpay",
+        provider_refund_id="rfnd_fail_sync",
+        amount=Decimal("200.00"),
+        currency="INR",
+        status="pending",
+    )
+    ref_partial = Refund(
+        payment_id=payment.id,
+        order_id=order.id,
+        refund_number=f"REF-{uuid.uuid4().hex[:8].upper()}",
+        provider="razorpay",
+        provider_refund_id="rfnd_ok_part_sync",
+        amount=Decimal("200.00"),
+        currency="INR",
+        status="pending",
+    )
+    ref_rest = Refund(
+        payment_id=payment.id,
+        order_id=order.id,
+        refund_number=f"REF-{uuid.uuid4().hex[:8].upper()}",
+        provider="razorpay",
+        provider_refund_id="rfnd_ok_rest_sync",
+        amount=Decimal("399.00"),
+        currency="INR",
+        status="pending",
+    )
+    db_session.add_all([ref_failed, ref_partial, ref_rest])
+    db_session.commit()
+
+    # 1. Failed refund sync keeps payment captured and order paid
+    monkeypatch.setattr(
+        "app.services.refund_service.fetch_razorpay_refund",
+        lambda refund_id: {
+            "id": refund_id,
+            "payment_id": payment.provider_payment_id,
+            "amount": 20000,
+            "currency": "INR",
+            "status": "failed",
+            "speed_requested": "normal",
+            "speed_processed": "normal",
+        },
+    )
+    fail_resp = client.post(
+        f"/businesses/{business.id}/refunds/{ref_failed.id}/sync",
+        headers=auth_headers(owner),
+    )
+    assert fail_resp.status_code == 200
+    assert fail_resp.json()["status"] == "failed"
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert payment.status == "captured"
+    assert order.payment_status == "paid"
+
+    # 2. Partial processed refund sync updates payment & order to partially_refunded
+    monkeypatch.setattr(
+        "app.services.refund_service.fetch_razorpay_refund",
+        lambda refund_id: {
+            "id": refund_id,
+            "payment_id": payment.provider_payment_id,
+            "amount": 20000,
+            "currency": "INR",
+            "status": "processed",
+            "speed_requested": "normal",
+            "speed_processed": "normal",
+        },
+    )
+    part_resp = client.post(
+        f"/businesses/{business.id}/refunds/{ref_partial.id}/sync",
+        headers=auth_headers(owner),
+    )
+    assert part_resp.status_code == 200
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert payment.status == "partially_refunded"
+    assert order.payment_status == "partially_refunded"
+
+    # 3. Remaining processed refund sync updates payment & order to refunded
+    monkeypatch.setattr(
+        "app.services.refund_service.fetch_razorpay_refund",
+        lambda refund_id: {
+            "id": refund_id,
+            "payment_id": payment.provider_payment_id,
+            "amount": 39900,
+            "currency": "INR",
+            "status": "processed",
+            "speed_requested": "normal",
+            "speed_processed": "normal",
+        },
+    )
+    full_resp = client.post(
+        f"/businesses/{business.id}/refunds/{ref_rest.id}/sync",
+        headers=auth_headers(owner),
+    )
+    assert full_resp.status_code == 200
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert payment.status == "refunded"
+    assert order.payment_status == "refunded"

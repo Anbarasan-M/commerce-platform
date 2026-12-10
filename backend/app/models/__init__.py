@@ -16,3 +16,13 @@ from app.models.order_item import OrderItem
 from app.models.payment import Payment
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.refund import Refund
+from app.models.shipment import (
+    Shipment,
+    ShipmentItem,
+    ShipmentTrackingEvent,
+)
+from app.models.returns import (
+    Return,
+    ReturnItem,
+    ReturnTrackingEvent,
+)

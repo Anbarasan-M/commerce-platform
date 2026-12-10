@@ -3,6 +3,8 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
+from sqlalchemy.orm import relationship
+
 from sqlalchemy import (
     Uuid,
     String,
@@ -141,4 +143,14 @@ class Order(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False
+    )
+    
+    shipments = relationship(
+    "Shipment",
+    back_populates="order",
+    )
+
+    returns = relationship(
+        "Return",
+        back_populates="order",
     )

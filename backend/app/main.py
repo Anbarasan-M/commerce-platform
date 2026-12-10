@@ -13,6 +13,8 @@ from app.api import orders
 from app.api.payments import router as payments_router
 from app.api.payment_webhooks import router as payment_webhooks_router
 from app.api.refunds import router as refunds_router
+from app.api.shipments import router as shipments_router
+from app.api.returns import router as returns_router
 
 app = FastAPI(
     title="Commerce Platform API",
@@ -20,6 +22,7 @@ app = FastAPI(
     version="0.1.0"
 )
 
+app.include_router(shipments_router)
 app.include_router(auth_router)
 app.include_router(businesses_router)
 app.include_router(stores_router)
@@ -33,6 +36,7 @@ app.include_router(orders.router)
 app.include_router(payments_router)
 app.include_router(payment_webhooks_router)
 app.include_router(refunds_router)
+app.include_router(returns_router)
 
 @app.get("/")
 def root():

@@ -348,7 +348,7 @@ def get_business_orders(
 ALLOWED_TRANSITIONS = {
     "pending": {"confirmed", "cancelled"},
     "confirmed": {"processing", "cancelled"},
-    "processing": {"shipped", "cancelled"},
+    "processing": {"cancelled"},
     "shipped": {"delivered"},
     "delivered": set(),
     "cancelled": set(),

@@ -222,9 +222,38 @@ def test_order_status_full_lifecycle_pending_to_delivered_deducts_stock_on_ship(
         assert resp.status_code == 200
         assert resp.json()["status"] == next_status
 
-    # Shipping deducts physical stock, releases reservation, and logs movement
-    ship_resp = client.patch(
+    # Direct processing -> shipped via order status endpoint is now blocked (must go through shipments)
+    direct_ship = client.patch(
         status_url, json={"status": "shipped"}, headers=auth_headers(staff)
+    )
+    assert direct_ship.status_code == 400
+    assert (
+        direct_ship.json()["detail"]
+        == "Cannot change order status from processing to shipped"
+    )
+
+    # Create and ship via Shipments API -> deducts physical stock, releases reservation, and moves order to shipped
+    order_item_id = order_data["items"][0]["id"]
+    shipment_resp = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/shipments",
+        json={"items": [{"order_item_id": order_item_id, "quantity": 4}]},
+        headers=auth_headers(staff),
+    )
+    assert shipment_resp.status_code == 201
+    shipment_id = shipment_resp.json()["id"]
+
+    assert (
+        client.patch(
+            f"/businesses/{business.id}/shipments/{shipment_id}/status",
+            json={"status": "ready_to_ship"},
+            headers=auth_headers(staff),
+        ).status_code
+        == 200
+    )
+    ship_resp = client.patch(
+        f"/businesses/{business.id}/shipments/{shipment_id}/status",
+        json={"status": "shipped"},
+        headers=auth_headers(staff),
     )
     assert ship_resp.status_code == 200
     assert ship_resp.json()["status"] == "shipped"
@@ -242,7 +271,6 @@ def test_order_status_full_lifecycle_pending_to_delivered_deducts_stock_on_ship(
     assert movement.movement_type == "sale"
     assert movement.quantity_change == -4
     assert movement.quantity_after == 6
-    assert movement.reason == f"Order {order_data['order_number']} shipped"
 
     deliver_resp = client.patch(
         status_url, json={"status": "delivered"}, headers=auth_headers(staff)
@@ -645,3 +673,242 @@ def test_order_status_fully_paid_cancel_allows_and_releases_stock(
     db_session.refresh(inventory)
     assert inventory.quantity_on_hand == 10
     assert inventory.reserved_quantity == 0
+
+
+
+def test_order_cancel_partially_refunded_payment_refunds_only_remaining_balance(
+    client: TestClient,
+    db_session,
+    monkeypatch,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.refund import Refund
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="CAN-PART", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0))
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(
+        client, db_session, business, store, variant, quantity=2
+    )
+    order_id = uuid.UUID(order_data["id"])
+    payment = Payment(
+        order_id=order_id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+        provider="razorpay",
+        provider_payment_id="pay_can_part_1",
+        amount=Decimal("1000.00"),
+        currency="INR",
+        status="partially_refunded",
+    )
+    db_session.add(payment)
+    db_session.flush()
+    db_session.add(
+        Refund(
+            payment_id=payment.id,
+            order_id=order_id,
+            refund_number="REF-PRIOR-1",
+            provider="razorpay",
+            provider_refund_id="rfnd_prior_1",
+            amount=Decimal("300.00"),
+            currency="INR",
+            status="processed",
+        )
+    )
+    db_session.commit()
+
+    submitted = []
+    monkeypatch.setattr(
+        "app.services.order_service.submit_refund_to_razorpay",
+        lambda db, business_id, refund_id: submitted.append(refund_id),
+    )
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "cancelled"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "cancelled"
+
+    refunds = db_session.query(Refund).filter(Refund.payment_id == payment.id).all()
+    assert len(refunds) == 2
+    new_refund = next(r for r in refunds if r.refund_number != "REF-PRIOR-1")
+    assert Decimal(str(new_refund.amount)) == Decimal("700.00")
+    assert submitted == [new_refund.id]
+
+
+def test_order_cancel_pending_payment_creates_no_refund(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.refund import Refund
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(product=product, sku="CAN-PEND", status="active")
+    db_session.add(Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0))
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(client, db_session, business, store, variant)
+    order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            amount=Decimal(order_data["total_amount"]),
+            currency="INR",
+            status="pending",
+        )
+    )
+    db_session.commit()
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "cancelled"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    assert db_session.query(Refund).filter(Refund.order_id == order_id).count() == 0
+
+
+def test_order_cancel_razorpay_submission_failure_keeps_cancellation_committed(
+    client: TestClient,
+    db_session,
+    monkeypatch,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.order import Order
+    from app.models.refund import Refund
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(product=product, sku="CAN-FAIL-SUB", status="active")
+    inventory = Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    db_session.add(inventory)
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(client, db_session, business, store, variant)
+    order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_payment_id="pay_fail_sub_1",
+            amount=Decimal(order_data["total_amount"]),
+            currency="INR",
+            status="captured",
+        )
+    )
+    db_session.commit()
+
+    def _boom(**kwargs):
+        raise RuntimeError("Razorpay unreachable")
+
+    monkeypatch.setattr("app.services.order_service.submit_refund_to_razorpay", _boom)
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "cancelled"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "cancelled"
+
+    order = db_session.query(Order).filter(Order.id == order_id).first()
+    refund = db_session.query(Refund).filter(Refund.order_id == order_id).first()
+    db_session.refresh(inventory)
+    assert order.status == "cancelled"
+    assert inventory.reserved_quantity == 0
+    assert refund is not None
+    assert refund.status == "pending"
+
+
+def test_order_cancel_insufficient_reserved_inventory_rolls_back(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.order import Order
+    from app.models.refund import Refund
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(product=product, sku="CAN-ROLLBACK", status="active")
+    inventory = Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    db_session.add(inventory)
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(
+        client, db_session, business, store, variant, quantity=3
+    )
+    order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_payment_id="pay_rb_1",
+            amount=Decimal(order_data["total_amount"]),
+            currency="INR",
+            status="captured",
+        )
+    )
+    # Simulate corrupted/insufficient reserved stock
+    inventory.reserved_quantity = 1
+    db_session.commit()
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "cancelled"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Reserved inventory is insufficient to cancel this order"
+
+    order = db_session.query(Order).filter(Order.id == order_id).first()
+    assert order.status == "pending"
+    assert db_session.query(Refund).filter(Refund.order_id == order_id).count() == 0
