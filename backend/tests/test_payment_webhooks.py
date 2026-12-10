@@ -451,7 +451,7 @@ def test_webhook_refund_created_via_receipt_and_processed_updates_payment(
     assert created_resp.status_code == 200
     db_session.refresh(refund)
     assert refund.provider_refund_id == "rfnd_wh_1"
-    assert refund.status == "pending"
+    assert refund.status == "processing"
 
     # refund.processed settles refund and sets payment to partially_refunded
     processed_body = json.dumps(

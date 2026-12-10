@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -9,10 +10,11 @@ from sqlalchemy.orm import Session
 from app.models.payment import Payment
 from app.models.order import Order
 from app.models.payment_webhook_event import PaymentWebhookEvent
-
 from app.models.refund import Refund
-from sqlalchemy import func
-from decimal import Decimal
+
+from app.services.order_payment_service import (
+    recalculate_order_payment_status,
+)
 
 def process_razorpay_webhook(
     db: Session,
@@ -84,6 +86,11 @@ def process_razorpay_webhook(
             "payment.captured",
             "payment.failed",
         }:
+            db.execute(
+                update(PaymentWebhookEvent)
+                .where(PaymentWebhookEvent.id == inserted_event_id)
+                .values(status="ignored")
+            )
             db.commit()
 
             return {
@@ -115,6 +122,12 @@ def process_razorpay_webhook(
         if not payment:
             raise ValueError("Payment record not found")
 
+        if (
+            payment.provider_payment_id
+            and payment.provider_payment_id != gateway_payment_id
+        ):
+            raise ValueError("Razorpay payment ID mismatch")
+
         # Verify amount and currency against our internal record.
         expected_amount = int(payment.amount * 100)
 
@@ -135,22 +148,15 @@ def process_razorpay_webhook(
 
         gateway_status = payment_entity.get("status")
 
-        # Never allow an old failure event to overwrite a captured payment.
-        if payment.status == "captured":
-            db.commit()
+        if event_type == "payment.authorized" and gateway_status != "authorized":
+            raise ValueError("Payment authorized event has invalid gateway status")
 
-            return {
-                "message": "Payment already captured",
-                "event_id": event_id,
-            }
+        if event_type == "payment.failed" and gateway_status != "failed":
+            raise ValueError("Payment failed event has invalid gateway status")
 
         if event_type == "payment.authorized":
-            if gateway_status in {"authorized", "captured"}:
-                payment.status = (
-                    "captured" if gateway_status == "captured"
-                    else "authorized"
-                )
-
+            if payment.status in {"pending", "initiated", "authorized"}:
+                payment.status = "authorized"
                 payment.provider_payment_id = gateway_payment_id
                 payment.payment_method = payment_entity.get("method")
 
@@ -158,30 +164,57 @@ def process_razorpay_webhook(
             if gateway_status != "captured":
                 raise ValueError("Payment is not captured at gateway")
 
-            if order.payment_status == "paid":
-                # Preserve the gateway capture for investigation.
-                payment.status = "captured"
-                payment.provider_payment_id = gateway_payment_id
-                payment.payment_method = payment_entity.get("method")
-                payment.failure_reason = (
-                    "Additional captured payment; reconciliation required"
-                )
-            else:
-                payment.status = "captured"
-                payment.provider_payment_id = gateway_payment_id
-                payment.payment_method = payment_entity.get("method")
-                payment.failure_reason = None
+            # Preserve an existing capture belonging to this payment.
+            if payment.status in {
+                "captured",
+                "partially_refunded",
+                "refunded",
+            }:
+                db.commit()
 
-                order.payment_status = "paid"
+                return {
+                    "message": "Payment already captured",
+                    "event_id": event_id,
+                }
+
+            payment.status = "captured"
+            payment.provider_payment_id = gateway_payment_id
+            payment.payment_method = payment_entity.get("method")
+            payment.failure_reason = None
+
+            # Recalculate after updating the payment.
+            db.flush()
+            recalculate_order_payment_status(
+                db,
+                order,
+            )
 
         elif event_type == "payment.failed":
             if gateway_status == "failed":
+                if payment.status in {
+                    "captured",
+                    "partially_refunded",
+                    "refunded",
+                }:
+                    db.commit()
+
+                    return {
+                        "message": "Payment already captured; failure ignored",
+                        "event_id": event_id,
+                    }
+
                 payment.status = "failed"
                 payment.provider_payment_id = gateway_payment_id
                 payment.failure_reason = (
                     payment_entity.get("error_description")
                     or payment_entity.get("error_reason")
                     or "Payment failed"
+                )
+
+                db.flush()
+                recalculate_order_payment_status(
+                    db,
+                    order,
                 )
 
         db.commit()
@@ -192,7 +225,7 @@ def process_razorpay_webhook(
             "event_type": event_type,
         }
 
-    except Exception as exc:
+    except Exception:
         db.rollback()
         raise
     
@@ -332,14 +365,33 @@ def process_refund_webhook(
                 "reconciliation_required": True,
             }
 
+        # Ensure associated payment and order statuses remain consistent.
+        recalculate_payment_refund_status(db, payment)
+
+        order = db.execute(
+            select(Order)
+            .where(Order.id == payment.order_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if order is None:
+            raise ValueError("Associated order not found")
+
+        recalculate_order_payment_status(db, order)
+
         return {
             "message": "Refund already in terminal state",
             "refund_id": gateway_refund_id,
             "status": refund.status,
+            "payment_status": payment.status,
         }
 
+    if event_type == "refund.created" and gateway_status != "pending":
+        raise ValueError("Refund created event has invalid gateway status")
+
     if event_type == "refund.created":
-        refund.status = "pending"
+        if refund.status not in {"processing", "processed", "failed"}:
+            refund.status = "pending"
 
     elif event_type == "refund.processed":
         if gateway_status != "processed":
@@ -361,6 +413,20 @@ def process_refund_webhook(
     refund.gateway_response = refund_entity
 
     recalculate_payment_refund_status(db, payment)
+    
+    order = db.execute(
+        select(Order)
+        .where(Order.id == payment.order_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if order is None:
+        raise ValueError("Associated order not found")
+
+    recalculate_order_payment_status(
+        db,
+        order,
+    )
 
     return {
         "message": "Refund webhook processed successfully",

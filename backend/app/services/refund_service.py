@@ -23,6 +23,90 @@ def generate_refund_number() -> str:
     return f"REF-{uuid.uuid4().hex[:12].upper()}"
 
 
+def _create_refund_record(
+    db: Session,
+    payment: Payment,
+    refund_data: RefundCreate,
+    user_id: uuid.UUID | None = None,
+) -> Refund:
+
+    """
+    Create a refund record within the caller's transaction.
+
+    The caller must lock the payment row before calling
+    this helper to prevent concurrent refund reservations.
+
+    This function does not commit or rollback.
+    """
+    
+    if payment.provider != "razorpay":
+        raise ValueError("Unsupported payment provider")
+
+    if payment.status not in REFUNDABLE_PAYMENT_STATUSES:
+        raise ValueError(
+            "Only captured payments can be refunded"
+        )
+
+    if not payment.provider_payment_id:
+        raise ValueError("Gateway payment ID is missing")
+
+    # Calculate the amount already refunded or reserved.
+    reserved_amount = db.execute(
+        select(
+            func.coalesce(
+                func.sum(Refund.amount),
+                0,
+            )
+        ).where(
+            Refund.payment_id == payment.id,
+            Refund.status.in_(
+                ACTIVE_REFUND_STATUSES | {"processed"}
+            ),
+        )
+    ).scalar_one()
+
+    reserved_amount = Decimal(str(reserved_amount))
+
+    refundable_balance = (
+        Decimal(str(payment.amount)) - reserved_amount
+    )
+
+    if refundable_balance <= 0:
+        raise ValueError("No refundable balance available")
+
+    refund_amount = (
+        refund_data.amount
+        if refund_data.amount is not None
+        else refundable_balance
+    )
+
+    refund_amount = Decimal(str(refund_amount))
+
+    if refund_amount > refundable_balance:
+        raise ValueError(
+            f"Refund amount exceeds available balance "
+            f"of {refundable_balance}"
+        )
+
+    refund = Refund(
+        payment_id=payment.id,
+        order_id=payment.order_id,
+        refund_number=generate_refund_number(),
+        provider=payment.provider,
+        amount=refund_amount,
+        currency=payment.currency,
+        status="pending",
+        reason=refund_data.reason,
+        speed_requested=refund_data.speed_requested,
+        initiated_by_user_id=user_id,
+    )
+
+    db.add(refund)
+    db.flush()
+
+    return refund
+
+
 def initiate_refund(
     db: Session,
     business_id: uuid.UUID,
@@ -32,8 +116,6 @@ def initiate_refund(
 ) -> Refund:
 
     try:
-        # Lock the payment row.
-        # This serializes refund requests for the same payment.
         payment = db.execute(
             select(Payment)
             .where(
@@ -46,74 +128,13 @@ def initiate_refund(
         if not payment:
             raise ValueError("Payment not found")
 
-        if payment.provider != "razorpay":
-            raise ValueError("Unsupported payment provider")
-
-        if payment.status not in REFUNDABLE_PAYMENT_STATUSES:
-            raise ValueError(
-                "Only captured payments can be refunded"
-            )
-
-        if not payment.provider_payment_id:
-            raise ValueError(
-                "Gateway payment ID is missing"
-            )
-
-        # Calculate the total already refunded or reserved.
-        reserved_amount = db.execute(
-            select(
-                func.coalesce(
-                    func.sum(Refund.amount),
-                    0,
-                )
-            ).where(
-                Refund.payment_id == payment.id,
-                Refund.status.in_(
-                    ACTIVE_REFUND_STATUSES | {"processed"}
-                ),
-            )
-        ).scalar_one()
-
-        reserved_amount = Decimal(str(reserved_amount))
-
-        refundable_balance = (
-            Decimal(str(payment.amount)) - reserved_amount
+        refund = _create_refund_record(
+            db=db,
+            payment=payment,
+            refund_data=refund_data,
+            user_id=user_id,
         )
 
-        if refundable_balance <= 0:
-            raise ValueError(
-                "No refundable balance available"
-            )
-
-        # If amount is omitted, refund the remaining balance.
-        refund_amount = (
-            refund_data.amount
-            if refund_data.amount is not None
-            else refundable_balance
-        )
-
-        refund_amount = Decimal(str(refund_amount))
-
-        if refund_amount > refundable_balance:
-            raise ValueError(
-                f"Refund amount exceeds available balance "
-                f"of {refundable_balance}"
-            )
-
-        refund = Refund(
-            payment_id=payment.id,
-            order_id=payment.order_id,
-            refund_number=generate_refund_number(),
-            provider=payment.provider,
-            amount=refund_amount,
-            currency=payment.currency,
-            status="pending",
-            reason=refund_data.reason,
-            speed_requested=refund_data.speed_requested,
-            initiated_by_user_id=user_id,
-        )
-
-        db.add(refund)
         db.commit()
         db.refresh(refund)
 

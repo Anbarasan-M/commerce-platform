@@ -18,6 +18,23 @@ from app.models.product_variant import ProductVariant
 
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
+from app.models.payment import Payment
+
+from app.schemas.refund import RefundCreate
+
+from app.services.order_payment_service import (
+    get_order_net_paid,
+    recalculate_order_payment_status,
+)
+from app.services.refund_service import (
+    _create_refund_record,
+    submit_refund_to_razorpay,
+)
+
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 def generate_order_number():
 
@@ -344,6 +361,8 @@ def update_order_status(
     order_id,
     new_status: str,
 ):
+    refund_ids = []
+
     try:
         # Lock the order to prevent concurrent status changes.
         order = db.execute(
@@ -359,6 +378,24 @@ def update_order_status(
             raise ValueError("Order not found")
 
         current_status = order.status
+        
+        # Recalculate payment status before validating the transition.
+        recalculate_order_payment_status(db, order)
+
+        # Payment validation for fulfilment transitions.
+        if new_status in {
+            "confirmed",
+            "processing",
+            "shipped",
+        }:
+            net_paid = get_order_net_paid(db, order)
+
+            if net_paid < Decimal(str(order.total_amount)):
+                raise ValueError(
+                    f"Cannot move order to {new_status}. "
+                    f"Outstanding amount: "
+                    f"{order.total_amount - net_paid}"
+                )
 
         allowed_statuses = ALLOWED_TRANSITIONS.get(
             current_status,
@@ -407,6 +444,37 @@ def update_order_status(
                     )
 
                 inventory.reserved_quantity -= item.quantity
+
+            # Lock all payments belonging to this order.
+            payments = db.execute(
+                select(Payment)
+                .where(
+                    Payment.order_id == order.id,
+                    Payment.business_id == business_id,
+                )
+                .order_by(Payment.id)
+                .with_for_update()
+            ).scalars().all()
+
+            # Create refunds for captured payments.
+            for payment in payments:
+                if payment.status not in {
+                    "captured",
+                    "partially_refunded",
+                }:
+                    continue
+
+                refund = _create_refund_record(
+                    db=db,
+                    payment=payment,
+                    refund_data=RefundCreate(
+                        amount=None,
+                        reason="Order cancelled",
+                        speed_requested="normal",
+                    ),
+                    user_id=None,
+                )
+                refund_ids.append(refund.id)
 
         # Shipping: deduct stock and release its reservation.
         if new_status == "shipped":
@@ -459,7 +527,27 @@ def update_order_status(
 
         order.status = new_status
 
+        # Commit order cancellation, inventory release,
+        # and refund records together.
         db.commit()
+
+        # Submit refunds only after the transaction commits.
+        for refund_id in refund_ids:
+            try:
+                submit_refund_to_razorpay(
+                    db=db,
+                    business_id=business_id,
+                    refund_id=refund_id,
+                )
+            except Exception as exc:
+                # Cancellation is already committed.
+                # Keep the refund available for reconciliation.
+                logger.exception(
+                    "Failed to submit refund %s",
+                    refund_id,
+                )
+                db.rollback()
+
         db.refresh(order)
 
         return order

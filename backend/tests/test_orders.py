@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from app.models.cart import Cart
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
+from app.models.payment import Payment
 
 
 _SHIPPING_ADDRESS = {
@@ -198,6 +199,20 @@ def test_order_status_full_lifecycle_pending_to_delivered_deducts_stock_on_ship(
         client, db_session, business, store, variant, quantity=4
     )
     order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_payment_id=f"pay_{uuid.uuid4().hex[:8]}",
+            amount=Decimal(order_data["total_amount"]),
+            currency="INR",
+            status="captured",
+        )
+    )
+    db_session.commit()
     status_url = _order_status_url(business.id, order_id)
 
     for next_status in ["confirmed", "processing"]:
@@ -295,7 +310,22 @@ def test_order_status_invalid_transitions_return_400(
     db_session.commit()
 
     order_data, _ = _seed_checked_out_order(client, db_session, business, store, variant)
-    status_url = _order_status_url(business.id, uuid.UUID(order_data["id"]))
+    order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_payment_id=f"pay_{uuid.uuid4().hex[:8]}",
+            amount=Decimal(order_data["total_amount"]),
+            currency="INR",
+            status="captured",
+        )
+    )
+    db_session.commit()
+    status_url = _order_status_url(business.id, order_id)
 
     # Cannot jump directly from pending to shipped or delivered
     for bad_target in ["shipped", "delivered"]:
@@ -356,3 +386,262 @@ def test_order_status_validation_missing_and_auth_guards(
     )
     assert not_found.status_code == 400
     assert not_found.json()["detail"] == "Order not found"
+
+
+
+def test_order_status_unpaid_order_cannot_confirm_process_or_ship(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(product=product, sku="UNPAID-ORD", status="active")
+    db_session.add(Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0))
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(client, db_session, business, store, variant)
+    status_url = _order_status_url(business.id, uuid.UUID(order_data["id"]))
+
+    for target in ["confirmed", "processing", "shipped"]:
+        resp = client.patch(
+            status_url, json={"status": target}, headers=auth_headers(owner)
+        )
+        assert resp.status_code == 400
+        assert (
+            resp.json()["detail"]
+            == f"Cannot move order to {target}. Outstanding amount: {order_data['total_amount']}"
+        )
+
+
+
+def test_order_status_partially_paid_cannot_confirm(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="PART-PAID", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0))
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(
+        client, db_session, business, store, variant, quantity=2
+    )
+    order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            amount=Decimal("400.00"),
+            currency="INR",
+            status="captured",
+        )
+    )
+    db_session.commit()
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "confirmed"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Cannot move order to confirmed. Outstanding amount: 600.00"
+
+
+def test_order_status_partially_refunded_with_outstanding_balance_cannot_ship(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.refund import Refund
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="PART-REF-SHIP", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0))
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(
+        client, db_session, business, store, variant, quantity=2
+    )
+    order_id = uuid.UUID(order_data["id"])
+    status_url = _order_status_url(business.id, order_id)
+
+    payment = Payment(
+        order_id=order_id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+        provider="razorpay",
+        amount=Decimal("1000.00"),
+        currency="INR",
+        status="captured",
+    )
+    db_session.add(payment)
+    db_session.commit()
+
+    # Confirm and move to processing while fully paid
+    assert client.patch(status_url, json={"status": "confirmed"}, headers=auth_headers(owner)).status_code == 200
+    assert client.patch(status_url, json={"status": "processing"}, headers=auth_headers(owner)).status_code == 200
+
+    # Partial refund of 300.00 leaves net_paid = 700.00 (< 1000.00)
+    payment.status = "partially_refunded"
+    db_session.add(
+        Refund(
+            payment_id=payment.id,
+            order_id=order_id,
+            refund_number=f"REF-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            amount=Decimal("300.00"),
+            currency="INR",
+            status="processed",
+        )
+    )
+    db_session.commit()
+
+    ship_resp = client.patch(status_url, json={"status": "shipped"}, headers=auth_headers(owner))
+    assert ship_resp.status_code == 400
+    assert ship_resp.json()["detail"] == "Cannot move order to shipped. Outstanding amount: 300.00"
+
+
+def test_order_status_fully_refunded_cannot_confirm(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.refund import Refund
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="FULL-REF", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0))
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(
+        client, db_session, business, store, variant, quantity=1
+    )
+    order_id = uuid.UUID(order_data["id"])
+    payment = Payment(
+        order_id=order_id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+        provider="razorpay",
+        amount=Decimal("500.00"),
+        currency="INR",
+        status="refunded",
+    )
+    db_session.add(payment)
+    db_session.flush()
+    db_session.add(
+        Refund(
+            payment_id=payment.id,
+            order_id=order_id,
+            refund_number=f"REF-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            amount=Decimal("500.00"),
+            currency="INR",
+            status="processed",
+        )
+    )
+    db_session.commit()
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "confirmed"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Cannot move order to confirmed. Outstanding amount: 500.00"
+
+
+def test_order_status_fully_paid_cancel_allows_and_releases_stock(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="PAID-CANCEL", price=Decimal("500.00"), status="active"
+    )
+    inventory = Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    db_session.add(inventory)
+    db_session.commit()
+
+    order_data, _ = _seed_checked_out_order(
+        client, db_session, business, store, variant, quantity=3
+    )
+    order_id = uuid.UUID(order_data["id"])
+    db_session.add(
+        Payment(
+            order_id=order_id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_payment_id=f"pay_{uuid.uuid4().hex[:8]}",
+            amount=Decimal(order_data["total_amount"]),
+            currency="INR",
+            status="captured",
+        )
+    )
+    db_session.commit()
+
+    resp = client.patch(
+        _order_status_url(business.id, order_id),
+        json={"status": "cancelled"},
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "cancelled"
+
+    db_session.refresh(inventory)
+    assert inventory.quantity_on_hand == 10
+    assert inventory.reserved_quantity == 0
