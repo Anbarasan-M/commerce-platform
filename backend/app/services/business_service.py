@@ -51,7 +51,11 @@ def get_user_businesses(db: Session, user_id):
             BusinessMembership,
             Business.id == BusinessMembership.business_id
         )
-        .filter(BusinessMembership.user_id == user_id)
+        .filter(
+            BusinessMembership.user_id == user_id,
+            BusinessMembership.status == "active",
+            Business.status == "active",
+        )
         .all()
     )
 
