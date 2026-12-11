@@ -1,9 +1,11 @@
+from typing import Literal
 from uuid import UUID
 
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Query,
     status,
 )
 
@@ -18,6 +20,7 @@ from app.api.dependencies import (
 
 from app.schemas.shipment import (
     ShipmentCreate,
+    ShipmentListResponse,
     ShipmentResponse,
     ShipmentDetailResponse,
     ShipmentStatusUpdate,
@@ -27,6 +30,7 @@ from app.schemas.shipment import (
 from app.services.shipment_service import (
     create_shipment,
     update_shipment_status,
+    get_business_shipments,
     get_order_shipments,
     get_shipment_by_id,
     get_shipment_tracking,
@@ -63,6 +67,41 @@ def create_order_shipment(
             shipment_data=payload,
         )
 
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        )
+
+
+# 1b. List shipments belonging to a business (paginated)
+
+@router.get(
+    "/{business_id}/shipments",
+    response_model=ShipmentListResponse,
+)
+def list_business_shipments(
+    business_id: UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status"),
+    order_id: UUID | None = None,
+    sort_by: Literal["created_at", "status", "shipped_at"] = "created_at",
+    sort_order: Literal["asc", "desc"] = "desc",
+    db: Session = Depends(get_db),
+    membership=Depends(get_current_business_membership),
+):
+    try:
+        return get_business_shipments(
+            db=db,
+            business_id=business_id,
+            page=page,
+            page_size=page_size,
+            status=status_filter,
+            order_id=order_id,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
     except ValueError as error:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

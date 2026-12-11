@@ -1,17 +1,25 @@
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
-from app.schemas.payment import PaymentCreate, PaymentResponse, PaymentVerificationRequest
-from app.services.payment_service import(
+from app.schemas.payment import (
+    PaymentCreate,
+    PaymentListResponse,
+    PaymentResponse,
+    PaymentVerificationRequest,
+)
+from app.services.payment_service import (
     initiate_payment,
     create_razorpay_order,
-    verify_payment
-    )
+    verify_payment,
+    get_business_payments,
+)
 
 from app.api.dependencies import (
+    get_current_business_membership,
     require_business_role,
 )
 
@@ -20,6 +28,41 @@ router = APIRouter(
     prefix="/businesses",
     tags=["Payments"],
 )
+
+
+@router.get(
+    "/{business_id}/payments",
+    response_model=PaymentListResponse,
+)
+def list_business_payments(
+    business_id: UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status"),
+    provider: str | None = None,
+    order_id: UUID | None = None,
+    sort_by: Literal["created_at", "amount", "status"] = "created_at",
+    sort_order: Literal["asc", "desc"] = "desc",
+    db: Session = Depends(get_db),
+    membership=Depends(get_current_business_membership),
+):
+    try:
+        return get_business_payments(
+            db=db,
+            business_id=business_id,
+            page=page,
+            page_size=page_size,
+            status=status_filter,
+            provider=provider,
+            order_id=order_id,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e),
+        )
 
 
 @router.post(

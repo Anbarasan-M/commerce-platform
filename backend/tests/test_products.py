@@ -1149,3 +1149,37 @@ def test_delete_product_unauthenticated_returns_401(client: TestClient):
         _product_detail_url(uuid.uuid4(), uuid.uuid4(), uuid.uuid4())
     )
     assert response.status_code == 401
+
+
+def test_list_products_status_filter_and_sorting(
+    client: TestClient,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    create_product(business=business, store=store, name="Zebra Bag", status="active")
+    create_product(business=business, store=store, name="Alpha Hat", status="draft")
+    create_product(business=business, store=store, name="Mango Shirt", status="active")
+
+    # Filter by status=active and sort_by=name&sort_order=desc
+    resp = client.get(
+        f"{_products_url(business.id, store.id)}?status=active&sort_by=name&sort_order=desc&page=1&page_size=1",
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 2
+    assert body["total_pages"] == 2
+    assert body["items"][0]["name"] == "Zebra Bag"
+
+    p2 = client.get(
+        f"{_products_url(business.id, store.id)}?status=active&sort_by=name&sort_order=desc&page=2&page_size=1",
+        headers=auth_headers(owner),
+    )
+    assert p2.status_code == 200
+    assert p2.json()["items"][0]["name"] == "Mango Shirt"

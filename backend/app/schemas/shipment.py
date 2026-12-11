@@ -3,6 +3,8 @@ import uuid
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.pagination import PaginatedResponse
+
 
 # Shipment Items
 
@@ -83,3 +85,7 @@ class ShipmentStatusUpdate(BaseModel):
     status: str = Field(min_length=1, max_length=30)
     description: str | None = None
     location: str | None = None
+
+
+class ShipmentListResponse(PaginatedResponse[ShipmentResponse]):
+    pass

@@ -1,6 +1,8 @@
 from uuid import UUID
 from pydantic import BaseModel, Field
 
+from app.schemas.pagination import PaginatedResponse
+
 
 class ProductCreate(BaseModel):
     name: str = Field(min_length=2, max_length=200)
@@ -42,17 +44,5 @@ class CategoryResponse(BaseModel):
 
     model_config = {"from_attributes": True}
     
-class ProductListResponse(BaseModel):
-    items: list[ProductResponse]
-    total: int
-    page: int
-    page_size: int
-    total_pages: int
-    
-
-class ProductUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=2, max_length=200)
-    slug: str | None = Field(default=None, min_length=2, max_length=220)
-    description: str | None = None
-    brand: str | None = Field(default=None, max_length=100)
-    category_ids: list[UUID] | None = None
+class ProductListResponse(PaginatedResponse[ProductResponse]):
+    pass

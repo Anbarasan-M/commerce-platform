@@ -15,6 +15,18 @@ from app.services.payment_gateway import (
 )
 
 from app.core.config import settings
+from app.services.pagination import (
+    apply_sorting,
+    build_paginated_response,
+    paginate_select,
+)
+
+
+PAYMENT_SORT_COLUMNS = {
+    "created_at": Payment.created_at,
+    "amount": Payment.amount,
+    "status": Payment.status,
+}
 
 
 def generate_payment_number() -> str:
@@ -86,7 +98,7 @@ def initiate_payment(
     except Exception:
         db.rollback()
         raise
-    
+
 def create_razorpay_order(
     db: Session,
     payment_id,
@@ -291,3 +303,32 @@ def verify_payment(
     except Exception:
         db.rollback()
         raise
+
+
+def get_business_payments(
+    db: Session,
+    business_id: uuid.UUID,
+    page: int = 1,
+    page_size: int = 10,
+    status: str | None = None,
+    provider: str | None = None,
+    order_id: uuid.UUID | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+):
+    stmt = select(Payment).where(Payment.business_id == business_id)
+
+    if status:
+        stmt = stmt.where(Payment.status == status)
+
+    if provider:
+        stmt = stmt.where(Payment.provider == provider)
+
+    if order_id:
+        stmt = stmt.where(Payment.order_id == order_id)
+
+    stmt = apply_sorting(
+        stmt, Payment, PAYMENT_SORT_COLUMNS, sort_by, sort_order
+    )
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)

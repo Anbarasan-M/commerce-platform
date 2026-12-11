@@ -1440,14 +1440,9 @@ def test_return_to_refund_webhook_lifecycle(
         )
         assert ss_resp.status_code == 200
 
-    assert (
-        client.patch(
-            f"/businesses/{business.id}/orders/{order_id}/status",
-            json={"status": "delivered"},
-            headers=auth_headers(owner),
-        ).status_code
-        == 200
-    )
+    order_row = db_session.get(Order, order_id)
+    db_session.refresh(order_row)
+    assert order_row.status == "delivered"
 
     db_session.refresh(inventory)
     assert inventory.quantity_on_hand == 8
@@ -1589,3 +1584,89 @@ def test_return_to_refund_webhook_lifecycle(
     assert order.payment_status == "partially_refunded"
     # A refund must not change the operational order lifecycle.
     assert order.status == "delivered"
+
+
+def test_list_business_returns_pagination_filtering_and_sorting(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+
+    order_1, _, si_1 = _seed_shipment_with_item(
+        db_session, business, store, shipment_status="delivered", quantity=3
+    )
+    order_2, _, si_2 = _seed_shipment_with_item(
+        db_session, business, store, shipment_status="delivered", quantity=3
+    )
+
+    r1 = create_return(
+        db=db_session,
+        business_id=business.id,
+        order_id=order_1.id,
+        return_data=ReturnCreate(
+            reason="Reason 1",
+            items=[ReturnItemCreate(shipment_item_id=si_1.id, quantity=1)],
+        ),
+    )
+    r2 = create_return(
+        db=db_session,
+        business_id=business.id,
+        order_id=order_1.id,
+        return_data=ReturnCreate(
+            reason="Reason 2",
+            items=[ReturnItemCreate(shipment_item_id=si_1.id, quantity=1)],
+        ),
+    )
+    r3 = create_return(
+        db=db_session,
+        business_id=business.id,
+        order_id=order_2.id,
+        return_data=ReturnCreate(
+            reason="Reason 3",
+            items=[ReturnItemCreate(shipment_item_id=si_2.id, quantity=1)],
+        ),
+    )
+    approve_return(
+        db=db_session,
+        business_id=business.id,
+        return_id=r2.id,
+        approval_data=ReturnApproval(decision_notes="Approved"),
+    )
+
+    # Pagination
+    resp = client.get(
+        f"/businesses/{business.id}/returns?page=1&page_size=2",
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 3
+    assert body["total_pages"] == 2
+    assert len(body["items"]) == 2
+
+    # Filter by status=approved & order_id
+    filt = client.get(
+        f"/businesses/{business.id}/returns?status=approved&order_id={order_1.id}",
+        headers=auth_headers(owner),
+    )
+    assert filt.status_code == 200
+    assert filt.json()["total"] == 1
+    assert filt.json()["items"][0]["id"] == str(r2.id)
+
+    # Sort by status asc
+    sorted_resp = client.get(
+        f"/businesses/{business.id}/returns?sort_by=status&sort_order=asc",
+        headers=auth_headers(owner),
+    )
+    assert sorted_resp.status_code == 200
+    assert [i["status"] for i in sorted_resp.json()["items"]] == [
+        "approved",
+        "requested",
+        "requested",
+    ]

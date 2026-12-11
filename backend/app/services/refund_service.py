@@ -17,8 +17,20 @@ from app.models.shipment import ShipmentItem
 from app.services.payment_gateway import create_razorpay_refund, fetch_razorpay_refund
 from app.services.order_payment_service import recalculate_order_payment_status
 from app.services.payment_webhook_service import recalculate_payment_refund_status
+from app.services.pagination import (
+    apply_sorting,
+    build_paginated_response,
+    paginate_select,
+)
 
 logger = logging.getLogger(__name__)
+
+
+REFUND_SORT_COLUMNS = {
+    "created_at": Refund.created_at,
+    "amount": Refund.amount,
+    "status": Refund.status,
+}
 
 
 ACTIVE_REFUND_STATUSES = {"pending", "processing"}
@@ -767,3 +779,32 @@ def initiate_return_refund(
         .where(Refund.return_id == return_id)
         .order_by(Refund.created_at)
     ).scalars().all()
+
+
+def get_business_refunds(
+    db: Session,
+    business_id: uuid.UUID,
+    page: int = 1,
+    page_size: int = 10,
+    status: str | None = None,
+    order_id: uuid.UUID | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+):
+    stmt = (
+        select(Refund)
+        .join(Payment, Refund.payment_id == Payment.id)
+        .where(Payment.business_id == business_id)
+    )
+
+    if status:
+        stmt = stmt.where(Refund.status == status)
+
+    if order_id:
+        stmt = stmt.where(Refund.order_id == order_id)
+
+    stmt = apply_sorting(
+        stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order
+    )
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)

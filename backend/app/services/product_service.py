@@ -7,8 +7,15 @@ from app.models.category import Category
 from app.models.store import Store
 from app.models.business import Business
 from app.schemas.product import ProductCreate
-from math import ceil
+from app.services.pagination import apply_sorting, build_paginated_response
 from uuid import UUID
+
+
+PRODUCT_SORT_COLUMNS = {
+    "name": Product.name,
+    "status": Product.status,
+    "brand": Product.brand,
+}
 
 
 def create_product(
@@ -110,7 +117,10 @@ def get_business_products(
     page: int = 1,
     page_size: int = 10,
     category_id=None,
-    search: str | None = None
+    search: str | None = None,
+    status: str | None = None,
+    sort_by: str = "name",
+    sort_order: str = "asc",
 ):
     # Validate store ownership and status
     store = (
@@ -152,6 +162,10 @@ def get_business_products(
             Product.categories.any(Category.id == category_id)
         )
 
+    # Filter by status (still excludes inactive unless explicitly queried? keep inactive hidden by default)
+    if status:
+        query = query.filter(Product.status == status)
+
     # Search by product name
     if search:
         query = query.filter(
@@ -161,25 +175,19 @@ def get_business_products(
     # Calculate total matching products
     total = query.count()
 
-    # Calculate pagination
-    total_pages = ceil(total / page_size) if total else 0
+    sorted_query = apply_sorting(
+        query, Product, PRODUCT_SORT_COLUMNS, sort_by, sort_order
+    )
 
     products = (
-        query
+        sorted_query
         .options(selectinload(Product.categories))
-        .order_by(Product.name, Product.id)
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
 
-    return {
-        "items": products,
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": total_pages
-    }
+    return build_paginated_response(products, total, page, page_size)
 
 def get_product_by_id(
     db: Session,

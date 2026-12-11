@@ -4,6 +4,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
+from app.schemas.pagination import PaginatedResponse
+
 
 class RefundCreate(BaseModel):
     # None means refund the entire remaining refundable balance.
@@ -32,3 +34,7 @@ class RefundResponse(BaseModel):
     speed_processed: str | None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class RefundListResponse(PaginatedResponse[RefundResponse]):
+    pass

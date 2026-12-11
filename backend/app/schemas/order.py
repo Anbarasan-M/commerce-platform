@@ -11,6 +11,8 @@ from pydantic import (
 
 from typing import Literal
 
+from app.schemas.pagination import PaginatedResponse
+
 
 class ShippingAddress(BaseModel):
 
@@ -105,3 +107,7 @@ class OrderStatusUpdate(BaseModel):
         "delivered",
         "cancelled",
     ]
+
+
+class OrderListResponse(PaginatedResponse[OrderResponse]):
+    pass

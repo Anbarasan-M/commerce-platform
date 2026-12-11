@@ -1,9 +1,11 @@
+from typing import Literal
 from uuid import UUID
 
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Query,
     status,
 )
 
@@ -21,6 +23,7 @@ from app.schemas.returns import (
     ReturnApproval,
     ReturnStatusUpdate,
     ReturnInspection,
+    ReturnListResponse,
     ReturnResponse,
 )
 
@@ -30,6 +33,7 @@ from app.services.return_service import (
     update_return_status,
     inspect_return,
     complete_return,
+    get_business_returns,
     get_return_by_id,
 )
 
@@ -66,6 +70,41 @@ def create_order_return(
             return_data=payload,
         )
 
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        )
+
+
+# 1b. List returns belonging to a business (paginated)
+
+@router.get(
+    "/{business_id}/returns",
+    response_model=ReturnListResponse,
+)
+def list_business_returns(
+    business_id: UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status"),
+    order_id: UUID | None = None,
+    sort_by: Literal["created_at", "requested_at", "status"] = "created_at",
+    sort_order: Literal["asc", "desc"] = "desc",
+    db: Session = Depends(get_db),
+    membership=Depends(get_current_business_membership),
+):
+    try:
+        return get_business_returns(
+            db=db,
+            business_id=business_id,
+            page=page,
+            page_size=page_size,
+            status=status_filter,
+            order_id=order_id,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
     except ValueError as error:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

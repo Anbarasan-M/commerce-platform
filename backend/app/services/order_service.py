@@ -1,8 +1,8 @@
 import uuid
-
-from decimal import Decimal
-from uuid import UUID
 from datetime import datetime, timezone
+from decimal import Decimal
+from math import ceil
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 from sqlalchemy import select
@@ -324,26 +324,69 @@ def get_order_by_id(
     )
 
 
+ORDER_SORT_COLUMNS = {
+    "created_at": Order.created_at,
+    "total_amount": Order.total_amount,
+    "status": Order.status,
+}
+
+
 def get_business_orders(
     db: Session,
     business_id: UUID,
-    skip: int = 0,
-    limit: int = 20
+    page: int = 1,
+    page_size: int = 10,
+    status: str | None = None,
+    payment_status: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
 ):
+    sort_column = ORDER_SORT_COLUMNS.get(sort_by)
+    if sort_column is None:
+        raise ValueError(f"Unsupported sort_by field: {sort_by}")
+
+    if sort_order not in {"asc", "desc"}:
+        raise ValueError(f"Unsupported sort_order: {sort_order}")
+
+    query = db.query(Order).filter(Order.business_id == business_id)
+
+    if status:
+        query = query.filter(Order.status == status)
+
+    if payment_status:
+        query = query.filter(Order.payment_status == payment_status)
+
+    if date_from:
+        query = query.filter(Order.created_at >= date_from)
+
+    if date_to:
+        query = query.filter(Order.created_at <= date_to)
+
+    total = query.count()
+    total_pages = ceil(total / page_size) if total else 0
+    skip = (page - 1) * page_size
+
+    order_expr = (
+        sort_column.asc() if sort_order == "asc" else sort_column.desc()
+    )
+    tie_breaker = Order.id.asc() if sort_order == "asc" else Order.id.desc()
 
     orders = (
-        db.query(Order)
-        .filter(Order.business_id == business_id)
-        .order_by(Order.created_at.desc())
+        query.order_by(order_expr, tie_breaker)
         .offset(skip)
-        .limit(limit)
+        .limit(page_size)
         .all()
     )
 
-    return [
-        get_order_details(db, order)
-        for order in orders
-    ]
+    return {
+        "items": [get_order_details(db, order) for order in orders],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
 
 ALLOWED_TRANSITIONS = {
     "pending": {"confirmed", "cancelled"},

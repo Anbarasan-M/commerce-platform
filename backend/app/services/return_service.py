@@ -11,6 +11,18 @@ from app.models.inventory_movement import InventoryMovement
 from app.models.shipment import Shipment, ShipmentItem
 from app.models.returns import Return, ReturnItem, ReturnTrackingEvent
 from app.schemas.returns import ReturnCreate, ReturnApproval, ReturnInspection
+from app.services.pagination import (
+    apply_sorting,
+    build_paginated_response,
+    paginate_select,
+)
+
+
+RETURN_SORT_COLUMNS = {
+    "created_at": Return.created_at,
+    "requested_at": Return.requested_at,
+    "status": Return.status,
+}
 
 
 RETURN_STATUS_TRANSITIONS = {
@@ -492,3 +504,32 @@ def update_return_status(
     except Exception:
         db.rollback()
         raise
+
+
+def get_business_returns(
+    db: Session,
+    business_id: uuid.UUID,
+    page: int = 1,
+    page_size: int = 10,
+    status: str | None = None,
+    order_id: uuid.UUID | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+):
+    stmt = (
+        select(Return)
+        .where(Return.business_id == business_id)
+        .options(selectinload(Return.items))
+    )
+
+    if status:
+        stmt = stmt.where(Return.status == status)
+
+    if order_id:
+        stmt = stmt.where(Return.order_id == order_id)
+
+    stmt = apply_sorting(
+        stmt, Return, RETURN_SORT_COLUMNS, sort_by, sort_order
+    )
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)

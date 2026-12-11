@@ -558,3 +558,93 @@ def test_checkout_to_payment_capture_webhook_lifecycle(
     assert inventory.reserved_quantity == 2
     assert webhook_event.status == "processed"
     assert webhook_event.event_type == "payment.captured"
+
+
+def test_list_business_payments_pagination_filtering_and_sorting(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="PAY-PAG-1", price=Decimal("100.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=20, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    order_1 = _create_eligible_order(client, db_session, business, store, variant, quantity=1)
+    order_2 = _create_eligible_order(client, db_session, business, store, variant, quantity=3)
+
+    p1 = Payment(
+        order_id=order_1.id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number="PAY-LIST-1",
+        provider="razorpay",
+        amount=Decimal("100.00"),
+        currency="INR",
+        status="captured",
+    )
+    p2 = Payment(
+        order_id=order_2.id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number="PAY-LIST-2",
+        provider="razorpay",
+        amount=Decimal("300.00"),
+        currency="INR",
+        status="failed",
+    )
+    p3 = Payment(
+        order_id=order_2.id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number="PAY-LIST-3",
+        provider="cod",
+        amount=Decimal("200.00"),
+        currency="INR",
+        status="captured",
+    )
+    db_session.add_all([p1, p2, p3])
+    db_session.commit()
+
+    # Pagination
+    resp = client.get(
+        f"/businesses/{business.id}/payments?page=1&page_size=2",
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["total"] == 3
+    assert resp.json()["total_pages"] == 2
+    assert len(resp.json()["items"]) == 2
+
+    # Filter by status=captured & provider=razorpay
+    filt = client.get(
+        f"/businesses/{business.id}/payments?status=captured&provider=razorpay",
+        headers=auth_headers(owner),
+    )
+    assert filt.status_code == 200
+    assert filt.json()["total"] == 1
+    assert filt.json()["items"][0]["payment_number"] == "PAY-LIST-1"
+
+    # Sort by amount desc
+    sorted_resp = client.get(
+        f"/businesses/{business.id}/payments?sort_by=amount&sort_order=desc",
+        headers=auth_headers(owner),
+    )
+    assert sorted_resp.status_code == 200
+    assert [Decimal(i["amount"]) for i in sorted_resp.json()["items"]] == [
+        Decimal("300.00"),
+        Decimal("200.00"),
+        Decimal("100.00"),
+    ]

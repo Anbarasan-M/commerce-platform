@@ -2,6 +2,8 @@ import uuid
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.pagination import PaginatedResponse
+
 
 class ReturnItemCreate(BaseModel):
     shipment_item_id: uuid.UUID
@@ -79,3 +81,7 @@ class ReturnStatusUpdate(BaseModel):
         default=None,
         max_length=255,
     )
+
+
+class ReturnListResponse(PaginatedResponse[ReturnResponse]):
+    pass

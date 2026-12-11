@@ -493,3 +493,94 @@ def test_sync_refund_recalculates_order_payment_status_and_handles_failure(
     db_session.refresh(order)
     assert payment.status == "refunded"
     assert order.payment_status == "refunded"
+
+
+def test_list_business_refunds_pagination_filtering_and_sorting(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="REF-PAG-1", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=20, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    order_1, payment_1 = _seed_captured_payment(
+        client, db_session, business, store, variant, amount=Decimal("500.00"), provider_payment_id="pay_ref_pag_1"
+    )
+    order_2, payment_2 = _seed_captured_payment(
+        client, db_session, business, store, variant, amount=Decimal("500.00"), provider_payment_id="pay_ref_pag_2"
+    )
+
+    r1 = Refund(
+        payment_id=payment_1.id,
+        order_id=order_1.id,
+        refund_number="REF-PAG-1",
+        provider="razorpay",
+        amount=Decimal("100.00"),
+        currency="INR",
+        status="processed",
+    )
+    r2 = Refund(
+        payment_id=payment_1.id,
+        order_id=order_1.id,
+        refund_number="REF-PAG-2",
+        provider="razorpay",
+        amount=Decimal("300.00"),
+        currency="INR",
+        status="pending",
+    )
+    r3 = Refund(
+        payment_id=payment_2.id,
+        order_id=order_2.id,
+        refund_number="REF-PAG-3",
+        provider="razorpay",
+        amount=Decimal("200.00"),
+        currency="INR",
+        status="processed",
+    )
+    db_session.add_all([r1, r2, r3])
+    db_session.commit()
+
+    # Pagination
+    resp = client.get(
+        f"/businesses/{business.id}/refunds?page=2&page_size=2",
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["total"] == 3
+    assert resp.json()["total_pages"] == 2
+    assert len(resp.json()["items"]) == 1
+
+    # Filter by status=processed & order_id
+    filt = client.get(
+        f"/businesses/{business.id}/refunds?status=processed&order_id={order_1.id}",
+        headers=auth_headers(owner),
+    )
+    assert filt.status_code == 200
+    assert filt.json()["total"] == 1
+    assert filt.json()["items"][0]["refund_number"] == "REF-PAG-1"
+
+    # Sort by amount desc
+    sorted_resp = client.get(
+        f"/businesses/{business.id}/refunds?sort_by=amount&sort_order=desc",
+        headers=auth_headers(owner),
+    )
+    assert sorted_resp.status_code == 200
+    assert [Decimal(i["amount"]) for i in sorted_resp.json()["items"]] == [
+        Decimal("300.00"),
+        Decimal("200.00"),
+        Decimal("100.00"),
+    ]

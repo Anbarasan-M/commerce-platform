@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -70,6 +71,9 @@ def list_business_products(
 
     category_id: UUID | None = None,
     search: str | None = None,
+    status_filter: str | None = Query(default=None, alias="status"),
+    sort_by: Literal["name", "status", "brand"] = "name",
+    sort_order: Literal["asc", "desc"] = "asc",
 
     membership: BusinessMembership = Depends(
         get_current_business_membership
@@ -87,7 +91,10 @@ def list_business_products(
             page=page,
             page_size=page_size,
             category_id=category_id,
-            search=search
+            search=search,
+            status=status_filter,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
 
     except ValueError as e:

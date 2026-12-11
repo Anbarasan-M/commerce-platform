@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.pagination import PaginatedResponse
+
 
 class PaymentCreate(BaseModel):
     provider: str = Field(default="razorpay", min_length=1, max_length=50)
@@ -29,3 +31,7 @@ class PaymentVerificationRequest(BaseModel):
     razorpay_payment_id: str = Field(min_length=1)
     razorpay_order_id: str = Field(min_length=1)
     razorpay_signature: str = Field(min_length=1)
+
+
+class PaymentListResponse(PaginatedResponse[PaymentResponse]):
+    pass

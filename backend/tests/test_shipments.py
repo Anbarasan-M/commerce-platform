@@ -374,7 +374,7 @@ def test_shipment_api_full_lifecycle_and_retrieval_endpoints(
     db_session.refresh(order)
     assert inventory.quantity_on_hand == 8
     assert inventory.reserved_quantity == 0
-    assert order.status == "shipped"
+    assert order.status == "delivered"
 
     movement = (
         db_session.query(InventoryMovement)
@@ -448,3 +448,225 @@ def test_shipment_api_not_found_and_auth_guards(
         ).status_code
         == 404
     )
+
+
+def test_multiple_shipments_partial_delivery_keeps_order_shipped_until_all_delivered(
+    client,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from app.models.inventory import Inventory
+    from app.models.payment import Payment
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="MULTI-SHP-1", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    # 1. Checkout two units
+    session_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts"
+    ).json()["session_id"]
+    assert (
+        client.post(
+            f"/businesses/{business.id}/stores/{store.id}/carts/items",
+            json={"variant_id": str(variant.id), "quantity": 2},
+            headers={"X-Cart-Session": session_id},
+        ).status_code
+        == 200
+    )
+    checkout_resp = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+        json={
+            "customer_name": "Anbarasan",
+            "customer_email": "anbu@gmail.com",
+            "customer_phone": "+919876543210",
+            "shipping_address": _SHIPPING_ADDRESS,
+        },
+        headers={"X-Cart-Session": session_id},
+    )
+    assert checkout_resp.status_code == 201
+    order_data = checkout_resp.json()
+    order_id = uuid.UUID(order_data["id"])
+    order_item_id = order_data["items"][0]["id"]
+
+    order = db_session.get(Order, order_id)
+    order.payment_status = "paid"
+    db_session.add(
+        Payment(
+            order_id=order.id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_order_id=f"order_{uuid.uuid4().hex[:8]}",
+            provider_payment_id=f"pay_{uuid.uuid4().hex[:8]}",
+            amount=order.total_amount,
+            currency="INR",
+            status="captured",
+        )
+    )
+    db_session.commit()
+
+    for next_status in ("confirmed", "processing"):
+        assert (
+            client.patch(
+                f"/businesses/{business.id}/orders/{order_id}/status",
+                json={"status": next_status},
+                headers=auth_headers(owner),
+            ).status_code
+            == 200
+        )
+
+    # 2. Create two shipments, each containing one unit
+    shp_1 = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/shipments",
+        json={
+            "carrier_name": "Delhivery",
+            "tracking_number": "TRK-PART-1",
+            "items": [{"order_item_id": order_item_id, "quantity": 1}],
+        },
+        headers=auth_headers(owner),
+    )
+    assert shp_1.status_code == 201
+    shp_1_id = shp_1.json()["id"]
+
+    shp_2 = client.post(
+        f"/businesses/{business.id}/orders/{order_id}/shipments",
+        json={
+            "carrier_name": "Delhivery",
+            "tracking_number": "TRK-PART-2",
+            "items": [{"order_item_id": order_item_id, "quantity": 1}],
+        },
+        headers=auth_headers(owner),
+    )
+    assert shp_2.status_code == 201
+    shp_2_id = shp_2.json()["id"]
+
+    # 3. Ship both shipments
+    for shp_id in (shp_1_id, shp_2_id):
+        for status_val in ("ready_to_ship", "shipped"):
+            assert (
+                client.patch(
+                    f"/businesses/{business.id}/shipments/{shp_id}/status",
+                    json={"status": status_val},
+                    headers=auth_headers(owner),
+                ).status_code
+                == 200
+            )
+
+    db_session.refresh(order)
+    assert order.status == "shipped"
+
+    # 4. Deliver the first shipment
+    for status_val in ("in_transit", "out_for_delivery", "delivered"):
+        assert (
+            client.patch(
+                f"/businesses/{business.id}/shipments/{shp_1_id}/status",
+                json={"status": status_val},
+                headers=auth_headers(owner),
+            ).status_code
+            == 200
+        )
+
+    # 5. Assert order status is still shipped
+    db_session.refresh(order)
+    assert order.status == "shipped"
+
+    # 6. Deliver the second shipment
+    for status_val in ("in_transit", "out_for_delivery", "delivered"):
+        assert (
+            client.patch(
+                f"/businesses/{business.id}/shipments/{shp_2_id}/status",
+                json={"status": status_val},
+                headers=auth_headers(owner),
+            ).status_code
+            == 200
+        )
+
+    # 7. Assert order status becomes delivered
+    db_session.refresh(order)
+    assert order.status == "delivered"
+
+
+def test_list_business_shipments_pagination_filtering_and_sorting(
+    client,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+):
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+
+    order_1, _ = _seed_order_with_item(db_session, business, store, status="processing", quantity=2)
+    order_2, _ = _seed_order_with_item(db_session, business, store, status="processing", quantity=2)
+
+    s1 = Shipment(
+        business_id=business.id,
+        order_id=order_1.id,
+        shipment_number="SHP-PAG-1",
+        status="pending",
+        shipping_address=_SHIPPING_ADDRESS,
+    )
+    s2 = Shipment(
+        business_id=business.id,
+        order_id=order_1.id,
+        shipment_number="SHP-PAG-2",
+        status="delivered",
+        shipping_address=_SHIPPING_ADDRESS,
+    )
+    s3 = Shipment(
+        business_id=business.id,
+        order_id=order_2.id,
+        shipment_number="SHP-PAG-3",
+        status="delivered",
+        shipping_address=_SHIPPING_ADDRESS,
+    )
+    db_session.add_all([s1, s2, s3])
+    db_session.commit()
+
+    # Pagination
+    resp = client.get(
+        f"/businesses/{business.id}/shipments?page=2&page_size=2",
+        headers=auth_headers(owner),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 3
+    assert body["page"] == 2
+    assert body["page_size"] == 2
+    assert body["total_pages"] == 2
+    assert len(body["items"]) == 1
+
+    # Filter by status and order_id
+    filt = client.get(
+        f"/businesses/{business.id}/shipments?status=delivered&order_id={order_1.id}",
+        headers=auth_headers(owner),
+    )
+    assert filt.status_code == 200
+    assert filt.json()["total"] == 1
+    assert filt.json()["items"][0]["shipment_number"] == "SHP-PAG-2"
+
+    # Sort by status asc
+    sorted_resp = client.get(
+        f"/businesses/{business.id}/shipments?sort_by=status&sort_order=asc",
+        headers=auth_headers(owner),
+    )
+    assert sorted_resp.status_code == 200
+    statuses = [item["status"] for item in sorted_resp.json()["items"]]
+    assert statuses == ["delivered", "delivered", "pending"]

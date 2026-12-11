@@ -160,8 +160,13 @@ def test_list_and_get_order_success_and_guards(
 
     list_resp = client.get(_orders_url(business.id), headers=auth_headers(staff))
     assert list_resp.status_code == 200
-    assert len(list_resp.json()) == 1
-    assert list_resp.json()[0]["id"] == order_data["id"]
+    body = list_resp.json()
+    assert body["total"] == 1
+    assert body["page"] == 1
+    assert body["page_size"] == 10
+    assert body["total_pages"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["id"] == order_data["id"]
 
     get_resp = client.get(_order_detail_url(business.id, order_id), headers=auth_headers(staff))
     assert get_resp.status_code == 200
@@ -912,3 +917,141 @@ def test_order_cancel_insufficient_reserved_inventory_rolls_back(
     order = db_session.query(Order).filter(Order.id == order_id).first()
     assert order.status == "pending"
     assert db_session.query(Refund).filter(Refund.order_id == order_id).count() == 0
+
+
+def test_list_orders_pagination_filtering_and_sorting(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from datetime import datetime, timedelta, timezone
+    from app.models.order import Order
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="PAG-1", price=Decimal("100.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=50, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    # Empty business returns 0 total, 0 total_pages
+    empty_resp = client.get(_orders_url(business.id), headers=auth_headers(owner))
+    assert empty_resp.status_code == 200
+    assert empty_resp.json() == {
+        "items": [],
+        "total": 0,
+        "page": 1,
+        "page_size": 10,
+        "total_pages": 0,
+    }
+
+    # Seed 5 orders with varying amounts, statuses, payment_statuses, and timestamps
+    base_time = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    configs = [
+        ("pending", "unpaid", 1, 0),
+        ("confirmed", "paid", 3, 1),
+        ("processing", "paid", 2, 2),
+        ("processing", "paid", 5, 3),
+        ("cancelled", "unpaid", 4, 4),
+    ]
+    created_ids = []
+    for ord_status, pay_status, qty, day_offset in configs:
+        order_data, _ = _seed_checked_out_order(
+            client, db_session, business, store, variant, quantity=qty
+        )
+        ord_row = db_session.get(Order, uuid.UUID(order_data["id"]))
+        ord_row.status = ord_status
+        ord_row.payment_status = pay_status
+        ord_row.created_at = base_time + timedelta(days=day_offset)
+        created_ids.append(str(ord_row.id))
+    db_session.commit()
+
+    # Seed another business's order to verify isolation
+    other_biz, _ = create_business_with_membership(user=owner, role="owner")
+    other_store = create_store(business=other_biz)
+    other_prod = create_product(business=other_biz, store=other_store, status="active")
+    other_var = create_variant(
+        product=other_prod, sku="PAG-OTHER", price=Decimal("100.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=other_var.id, quantity_on_hand=10, reserved_quantity=0)
+    )
+    db_session.commit()
+    _seed_checked_out_order(client, db_session, other_biz, other_store, other_var, quantity=1)
+
+    # 1. Pagination: page 2 of page_size 2 -> 2 items, total 5, total_pages 3
+    p2_resp = client.get(
+        f"{_orders_url(business.id)}?page=2&page_size=2",
+        headers=auth_headers(owner),
+    )
+    assert p2_resp.status_code == 200
+    p2 = p2_resp.json()
+    assert p2["total"] == 5
+    assert p2["page"] == 2
+    assert p2["page_size"] == 2
+    assert p2["total_pages"] == 3
+    assert len(p2["items"]) == 2
+    # Default sort is created_at desc -> page 1 has offsets 4, 3; page 2 has 2, 1
+    assert [item["id"] for item in p2["items"]] == [created_ids[2], created_ids[1]]
+
+    # 2. Filter by status and payment_status
+    filt_resp = client.get(
+        f"{_orders_url(business.id)}?status=processing&payment_status=paid",
+        headers=auth_headers(owner),
+    )
+    assert filt_resp.status_code == 200
+    filt = filt_resp.json()
+    assert filt["total"] == 2
+    assert filt["total_pages"] == 1
+    assert {item["id"] for item in filt["items"]} == {created_ids[2], created_ids[3]}
+
+    # 3. Filter by date range (days 1..3)
+    date_resp = client.get(
+        _orders_url(business.id),
+        params={
+            "date_from": (base_time + timedelta(days=1)).isoformat(),
+            "date_to": (base_time + timedelta(days=3)).isoformat(),
+        },
+        headers=auth_headers(owner),
+    )
+    assert date_resp.status_code == 200
+    assert date_resp.json()["total"] == 3
+
+    # 4. Sort by total_amount asc
+    sort_resp = client.get(
+        f"{_orders_url(business.id)}?sort_by=total_amount&sort_order=asc&page_size=5",
+        headers=auth_headers(owner),
+    )
+    assert sort_resp.status_code == 200
+    totals = [Decimal(item["total_amount"]) for item in sort_resp.json()["items"]]
+    assert totals == [
+        Decimal("100.00"),
+        Decimal("200.00"),
+        Decimal("300.00"),
+        Decimal("400.00"),
+        Decimal("500.00"),
+    ]
+
+    # 5. Validation guards on query params
+    assert (
+        client.get(
+            f"{_orders_url(business.id)}?page=0", headers=auth_headers(owner)
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            f"{_orders_url(business.id)}?page_size=101", headers=auth_headers(owner)
+        ).status_code
+        == 422
+    )

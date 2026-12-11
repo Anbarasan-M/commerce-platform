@@ -17,6 +17,18 @@ from datetime import datetime, timezone
 
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
+from app.services.pagination import (
+    apply_sorting,
+    build_paginated_response,
+    paginate_select,
+)
+
+
+SHIPMENT_SORT_COLUMNS = {
+    "created_at": Shipment.created_at,
+    "status": Shipment.status,
+    "shipped_at": Shipment.shipped_at,
+}
 
 
 
@@ -334,7 +346,45 @@ def update_shipment_status(
             )
         )
 
-        # 8. Update order status if all quantities are shipped.
+        # 8. Update order status when all ordered quantities are delivered.
+        if new_status == "delivered" and order.status == "shipped":
+            db.flush()
+
+            order_items = db.execute(
+                select(OrderItem).where(
+                    OrderItem.order_id == order.id
+                )
+            ).scalars().all()
+
+            all_delivered = True
+
+            for order_item in order_items:
+                delivered_quantity = db.execute(
+                    select(
+                        func.coalesce(
+                            func.sum(ShipmentItem.quantity),
+                            0,
+                        )
+                    )
+                    .join(
+                        Shipment,
+                        Shipment.id == ShipmentItem.shipment_id,
+                    )
+                    .where(
+                        ShipmentItem.order_item_id == order_item.id,
+                        Shipment.order_id == order.id,
+                        Shipment.status == "delivered",
+                    )
+                ).scalar_one()
+
+                if delivered_quantity < order_item.quantity:
+                    all_delivered = False
+                    break
+
+            if all_delivered:
+                order.status = "delivered"
+
+        # 9. Update order status if all quantities are shipped.
         if new_status == "shipped":
 
             order_items = db.execute(
@@ -510,3 +560,32 @@ def cancel_shipment(
     except Exception:
         db.rollback()
         raise
+
+
+def get_business_shipments(
+    db: Session,
+    business_id: uuid.UUID,
+    page: int = 1,
+    page_size: int = 10,
+    status: str | None = None,
+    order_id: uuid.UUID | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+):
+    stmt = (
+        select(Shipment)
+        .where(Shipment.business_id == business_id)
+        .options(selectinload(Shipment.items))
+    )
+
+    if status:
+        stmt = stmt.where(Shipment.status == status)
+
+    if order_id:
+        stmt = stmt.where(Shipment.order_id == order_id)
+
+    stmt = apply_sorting(
+        stmt, Shipment, SHIPMENT_SORT_COLUMNS, sort_by, sort_order
+    )
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)
