@@ -38,11 +38,14 @@ def verify_razorpay_signature(
 ):
     client = get_razorpay_client()
 
-    client.utility.verify_payment_signature({
-        "razorpay_order_id": razorpay_order_id,
-        "razorpay_payment_id": razorpay_payment_id,
-        "razorpay_signature": razorpay_signature,
-    })
+    try:
+        client.utility.verify_payment_signature({
+            "razorpay_order_id": razorpay_order_id,
+            "razorpay_payment_id": razorpay_payment_id,
+            "razorpay_signature": razorpay_signature,
+        })
+    except razorpay.errors.SignatureVerificationError as exc:
+        raise ValueError("Invalid payment signature") from exc
 
 
 def fetch_razorpay_payment(razorpay_payment_id: str):

@@ -22,6 +22,10 @@ def enqueue_razorpay_webhook(
     event_id: str,
     payload: dict,
 ) -> dict:
+    normalized_event_id = event_id.strip() if event_id else ""
+    if not normalized_event_id or len(normalized_event_id) > 255:
+        raise ValueError("Invalid webhook event ID")
+
     event_type = payload.get("event")
 
     if not event_type:
@@ -34,7 +38,7 @@ def enqueue_razorpay_webhook(
         insert_fn(PaymentWebhookEvent)
         .values(
             id=uuid.uuid4(),
-            event_id=event_id,
+            event_id=normalized_event_id,
             event_type=event_type,
             payload=payload,
             status="pending",
@@ -54,12 +58,12 @@ def enqueue_razorpay_webhook(
         if inserted_event_id is None:
             return {
                 "message": "Duplicate webhook ignored",
-                "event_id": event_id,
+                "event_id": normalized_event_id,
             }
 
         return {
             "message": "Webhook accepted for processing",
-            "event_id": event_id,
+            "event_id": normalized_event_id,
             "event_type": event_type,
             "status": "pending",
         }

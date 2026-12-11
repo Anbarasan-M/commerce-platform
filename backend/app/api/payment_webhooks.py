@@ -44,6 +44,12 @@ async def razorpay_webhook(
             detail="Invalid webhook JSON",
         )
 
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid webhook payload",
+        )
+
     try:
         return enqueue_razorpay_webhook(
             db=db,
