@@ -9,6 +9,7 @@ from app.models.refund import Refund
 from app.services.order_payment_service import recalculate_order_payment_status
 from app.services.payment_gateway import fetch_razorpay_refund
 from app.services.payment_webhook_service import recalculate_payment_refund_status
+from app.services.reconciliation_log_service import create_reconciliation_log
 
 
 def reconcile_refund(
@@ -83,15 +84,37 @@ def reconcile_refund(
     if gateway_response.get("currency") != refund.currency:
         raise ValueError("Refund currency mismatch")
 
+    previous_status = refund.status
+
     # Never overwrite a terminal refund status.
     if refund.status in {"processed", "failed"}:
         if refund.status == gateway_status:
+            create_reconciliation_log(
+                db=db,
+                entity_type="refund",
+                entity_id=refund.id,
+                provider="razorpay",
+                previous_status=previous_status,
+                gateway_status=gateway_status,
+                resulting_status=refund.status,
+                result="unchanged",
+            )
             return {
                 "message": "Refund already reconciled",
                 "refund_id": str(refund.id),
                 "status": refund.status,
             }
 
+        create_reconciliation_log(
+            db=db,
+            entity_type="refund",
+            entity_id=refund.id,
+            provider="razorpay",
+            previous_status=previous_status,
+            gateway_status=gateway_status,
+            resulting_status=refund.status,
+            result="mismatch",
+        )
         return {
             "message": "Terminal refund status preserved",
             "refund_id": str(refund.id),
@@ -102,6 +125,16 @@ def reconcile_refund(
 
     # Keep processing refunds in processing while gateway still reports pending.
     if gateway_status == "pending":
+        create_reconciliation_log(
+            db=db,
+            entity_type="refund",
+            entity_id=refund.id,
+            provider="razorpay",
+            previous_status=previous_status,
+            gateway_status=gateway_status,
+            resulting_status=refund.status,
+            result="unchanged",
+        )
         return {
             "message": "Refund is still pending at gateway",
             "refund_id": str(refund.id),
@@ -128,6 +161,16 @@ def reconcile_refund(
 
     recalculate_payment_refund_status(db, payment)
     recalculate_order_payment_status(db, order)
+    create_reconciliation_log(
+        db=db,
+        entity_type="refund",
+        entity_id=refund.id,
+        provider="razorpay",
+        previous_status=previous_status,
+        gateway_status=gateway_status,
+        resulting_status=refund.status,
+        result="reconciled",
+    )
     db.flush()
 
     return {

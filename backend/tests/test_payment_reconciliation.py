@@ -6,6 +6,7 @@ import pytest
 from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.payment import Payment
+from app.models.reconciliation_log import ReconciliationLog
 
 from app.services.payment_reconciliation_service import (
     reconcile_payment,
@@ -573,3 +574,116 @@ def test_reconcile_multiple_matching_payments_does_not_update(
     assert payment.status == "pending"
     assert payment.provider_payment_id is None
     assert order.payment_status == "unpaid"
+
+
+def test_payment_reconciliation_creates_logs_for_reconciled_unchanged_and_mismatch(
+    client,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    # 1. Successful payment reconciliation creates a "reconciled" log
+    _, p_reconciled = _seed_order_and_payment(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+        payment_status="pending",
+        provider_order_id="order_log_rec",
+        provider_payment_id="pay_log_rec",
+    )
+    monkeypatch.setattr(
+        "app.services.payment_reconciliation_service.fetch_razorpay_payment",
+        lambda pid: {
+            "id": pid,
+            "order_id": "order_log_rec",
+            "amount": 119800,
+            "currency": "INR",
+            "status": "captured",
+        },
+    )
+    reconcile_payment(db_session, p_reconciled.id)
+    db_session.commit()
+
+    rec_log = (
+        db_session.query(ReconciliationLog)
+        .filter(
+            ReconciliationLog.entity_type == "payment",
+            ReconciliationLog.entity_id == p_reconciled.id,
+        )
+        .one()
+    )
+    assert rec_log.local_status_before == "pending"
+    assert rec_log.gateway_status == "captured"
+    assert rec_log.local_status_after == "captured"
+    assert rec_log.outcome == "reconciled"
+
+    # 2. Unchanged payment creates an "unchanged" log
+    _, p_unchanged = _seed_order_and_payment(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+        payment_status="captured",
+        provider_order_id="order_log_unch",
+        provider_payment_id="pay_log_unch",
+    )
+    monkeypatch.setattr(
+        "app.services.payment_reconciliation_service.fetch_razorpay_payment",
+        lambda pid: {
+            "id": pid,
+            "order_id": "order_log_unch",
+            "amount": 119800,
+            "currency": "INR",
+            "status": "captured",
+        },
+    )
+    reconcile_payment(db_session, p_unchanged.id)
+    db_session.commit()
+
+    unch_log = (
+        db_session.query(ReconciliationLog)
+        .filter(
+            ReconciliationLog.entity_type == "payment",
+            ReconciliationLog.entity_id == p_unchanged.id,
+        )
+        .one()
+    )
+    assert unch_log.local_status_before == "captured"
+    assert unch_log.gateway_status == "captured"
+    assert unch_log.local_status_after == "captured"
+    assert unch_log.outcome == "unchanged"
+
+    # 3. Payment terminal-state mismatch creates a "mismatch" log
+    _, p_mismatch = _seed_order_and_payment(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+        payment_status="captured",
+        provider_order_id="order_log_mis",
+        provider_payment_id="pay_log_mis",
+    )
+    monkeypatch.setattr(
+        "app.services.payment_reconciliation_service.fetch_razorpay_payment",
+        lambda pid: {
+            "id": pid,
+            "order_id": "order_log_mis",
+            "amount": 119800,
+            "currency": "INR",
+            "status": "failed",
+        },
+    )
+    reconcile_payment(db_session, p_mismatch.id)
+    db_session.commit()
+
+    mis_log = (
+        db_session.query(ReconciliationLog)
+        .filter(
+            ReconciliationLog.entity_type == "payment",
+            ReconciliationLog.entity_id == p_mismatch.id,
+        )
+        .one()
+    )
+    assert mis_log.local_status_before == "captured"
+    assert mis_log.gateway_status == "failed"
+    assert mis_log.local_status_after == "captured"
+    assert mis_log.outcome == "mismatch"

@@ -6,6 +6,7 @@ import pytest
 from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.payment import Payment
+from app.models.reconciliation_log import ReconciliationLog
 from app.models.refund import Refund
 from app.services.refund_reconciliation_service import reconcile_refund
 
@@ -371,3 +372,84 @@ def test_reconcile_refund_validations_and_missing_id(
     )
     with pytest.raises(ValueError, match="Refund currency mismatch"):
         reconcile_refund(db_session, refund.id)
+
+
+def test_refund_reconciliation_creates_logs_for_reconciled_and_mismatch(
+    client,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    # 4. Successful refund reconciliation creates a "reconciled" log
+    _, _, r_ok = _seed_refund(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+        refund_status="processing",
+        refund_amount=Decimal("500.00"),
+        provider_refund_id="rfnd_log_ok",
+        provider_payment_id="pay_log_ok",
+    )
+    monkeypatch.setattr(
+        "app.services.refund_reconciliation_service.fetch_razorpay_refund",
+        lambda rid: {
+            "id": rid,
+            "payment_id": "pay_log_ok",
+            "amount": 50000,
+            "currency": "INR",
+            "status": "processed",
+        },
+    )
+    reconcile_refund(db_session, r_ok.id)
+    db_session.commit()
+
+    ok_log = (
+        db_session.query(ReconciliationLog)
+        .filter(
+            ReconciliationLog.entity_type == "refund",
+            ReconciliationLog.entity_id == r_ok.id,
+        )
+        .one()
+    )
+    assert ok_log.local_status_before == "processing"
+    assert ok_log.gateway_status == "processed"
+    assert ok_log.local_status_after == "processed"
+    assert ok_log.outcome == "reconciled"
+
+    # 5. Conflicting refund terminal states create a "mismatch" log
+    _, _, r_mis = _seed_refund(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+        refund_status="failed",
+        refund_amount=Decimal("500.00"),
+        provider_refund_id="rfnd_log_mis",
+        provider_payment_id="pay_log_mis",
+    )
+    monkeypatch.setattr(
+        "app.services.refund_reconciliation_service.fetch_razorpay_refund",
+        lambda rid: {
+            "id": rid,
+            "payment_id": "pay_log_mis",
+            "amount": 50000,
+            "currency": "INR",
+            "status": "processed",
+        },
+    )
+    reconcile_refund(db_session, r_mis.id)
+    db_session.commit()
+
+    mis_log = (
+        db_session.query(ReconciliationLog)
+        .filter(
+            ReconciliationLog.entity_type == "refund",
+            ReconciliationLog.entity_id == r_mis.id,
+        )
+        .one()
+    )
+    assert mis_log.local_status_before == "failed"
+    assert mis_log.gateway_status == "processed"
+    assert mis_log.local_status_after == "failed"
+    assert mis_log.outcome == "mismatch"

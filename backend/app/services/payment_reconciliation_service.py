@@ -15,6 +15,9 @@ from app.services.payment_gateway import (
 from app.services.order_payment_service import (
     recalculate_order_payment_status,
 )
+from app.services.reconciliation_log_service import (
+    create_reconciliation_log,
+)
 
 
 def reconcile_payment(
@@ -107,6 +110,7 @@ def reconcile_payment(
         raise ValueError("Razorpay payment ID mismatch")
 
     gateway_status = gateway_payment.get("status")
+    previous_status = payment.status
 
     # Never overwrite a terminal payment status.
     if payment.status in {
@@ -122,12 +126,32 @@ def reconcile_payment(
                 and gateway_status == "captured"
             )
         ):
+            create_reconciliation_log(
+                db=db,
+                entity_type="payment",
+                entity_id=payment.id,
+                provider="razorpay",
+                previous_status=previous_status,
+                gateway_status=gateway_status,
+                resulting_status=payment.status,
+                result="unchanged",
+            )
             return {
                 "message": "Payment already reconciled",
                 "payment_id": str(payment.id),
                 "status": payment.status,
             }
 
+        create_reconciliation_log(
+            db=db,
+            entity_type="payment",
+            entity_id=payment.id,
+            provider="razorpay",
+            previous_status=previous_status,
+            gateway_status=gateway_status,
+            resulting_status=payment.status,
+            result="mismatch",
+        )
         return {
             "message": "Terminal payment status preserved",
             "payment_id": str(payment.id),
@@ -146,6 +170,16 @@ def reconcile_payment(
         payment.status = "failed"
 
     else:
+        create_reconciliation_log(
+            db=db,
+            entity_type="payment",
+            entity_id=payment.id,
+            provider="razorpay",
+            previous_status=previous_status,
+            gateway_status=gateway_status,
+            resulting_status=payment.status,
+            result="unchanged",
+        )
         return {
             "message": "Gateway payment is not in a final state",
             "payment_id": str(payment.id),
@@ -172,6 +206,17 @@ def reconcile_payment(
             db,
             order,
         )
+
+    create_reconciliation_log(
+        db=db,
+        entity_type="payment",
+        entity_id=payment.id,
+        provider="razorpay",
+        previous_status=previous_status,
+        gateway_status=gateway_status,
+        resulting_status=payment.status,
+        result="reconciled",
+    )
 
     db.flush()
 

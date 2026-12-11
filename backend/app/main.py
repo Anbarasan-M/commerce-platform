@@ -1,4 +1,13 @@
+import asyncio
+from contextlib import asynccontextmanager
+import logging
+
 from fastapi import FastAPI
+
+from app.services.reconciliation_runner import (
+    DEFAULT_RECONCILIATION_INTERVAL_SECONDS,
+    run_reconciliation_job,
+)
 
 from app.api.auth import router as auth_router
 from app.api.businesses import router as businesses_router
@@ -16,10 +25,33 @@ from app.api.refunds import router as refunds_router
 from app.api.shipments import router as shipments_router
 from app.api.returns import router as returns_router
 
+logger = logging.getLogger(__name__)
+
+
+async def _reconciliation_scheduler():
+    while True:
+        await asyncio.sleep(DEFAULT_RECONCILIATION_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(run_reconciliation_job)
+        except Exception:
+            logger.exception("Scheduled reconciliation run failed")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(_reconciliation_scheduler())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 app = FastAPI(
     title="Commerce Platform API",
     description="Multi-tenant commerce SaaS platform",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.include_router(shipments_router)
