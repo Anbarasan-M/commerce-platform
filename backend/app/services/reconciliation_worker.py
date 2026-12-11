@@ -4,6 +4,7 @@ import signal
 import threading
 from typing import Callable, Sequence
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database.database import SessionLocal
@@ -18,6 +19,60 @@ from app.services.reconciliation_runner import (
 
 logger = logging.getLogger(__name__)
 
+RECONCILIATION_ADVISORY_LOCK_ID = 748291034512345678
+_LOCAL_LOCKS_GUARD = threading.Lock()
+_LOCAL_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_local_lock(lock_id: int) -> threading.Lock:
+    with _LOCAL_LOCKS_GUARD:
+        lock = _LOCAL_LOCKS.get(lock_id)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCAL_LOCKS[lock_id] = lock
+        return lock
+
+
+def _dialect_name(db: Session) -> str:
+    if not hasattr(db, "get_bind"):
+        return "local"
+    bind = db.get_bind()
+    return bind.dialect.name if bind is not None else "local"
+
+
+def try_acquire_reconciliation_lock(
+    db: Session,
+    *,
+    lock_id: int = RECONCILIATION_ADVISORY_LOCK_ID,
+) -> bool:
+    """Acquire a non-blocking distributed lock (PostgreSQL advisory lock or local fallback)."""
+    if _dialect_name(db) == "postgresql":
+        acquired = db.execute(
+            text("SELECT pg_try_advisory_lock(:lock_id)"),
+            {"lock_id": lock_id},
+        ).scalar_one()
+        return bool(acquired)
+
+    return _get_local_lock(lock_id).acquire(blocking=False)
+
+
+def release_reconciliation_lock(
+    db: Session,
+    *,
+    lock_id: int = RECONCILIATION_ADVISORY_LOCK_ID,
+) -> None:
+    """Release a previously acquired reconciliation lock."""
+    if _dialect_name(db) == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_unlock(:lock_id)"),
+            {"lock_id": lock_id},
+        )
+        return
+
+    local_lock = _get_local_lock(lock_id)
+    if local_lock.locked():
+        local_lock.release()
+
 
 def run_reconciliation_cycle(
     *,
@@ -26,10 +81,20 @@ def run_reconciliation_cycle(
     refund_stale_minutes: int = DEFAULT_REFUND_STALE_MINUTES,
     payment_batch_size: int = DEFAULT_PAYMENT_BATCH_SIZE,
     refund_batch_size: int = DEFAULT_REFUND_BATCH_SIZE,
+    lock_id: int = RECONCILIATION_ADVISORY_LOCK_ID,
 ) -> dict:
     """Execute one reconciliation cycle in an isolated database session."""
     db = session_factory()
+    acquired = False
     try:
+        acquired = try_acquire_reconciliation_lock(db, lock_id=lock_id)
+        if not acquired:
+            logger.info(
+                "Skipping reconciliation cycle; advisory lock %s is held by another worker",
+                lock_id,
+            )
+            return {"skipped": True, "reason": "lock_not_acquired"}
+
         return run_reconciliation(
             db,
             payment_stale_minutes=payment_stale_minutes,
@@ -37,7 +102,19 @@ def run_reconciliation_cycle(
             payment_batch_size=payment_batch_size,
             refund_batch_size=refund_batch_size,
         )
+    except Exception:
+        if hasattr(db, "rollback"):
+            db.rollback()
+        raise
     finally:
+        if acquired:
+            try:
+                release_reconciliation_lock(db, lock_id=lock_id)
+            except Exception:
+                logger.exception(
+                    "Failed to release reconciliation advisory lock %s",
+                    lock_id,
+                )
         db.close()
 
 
