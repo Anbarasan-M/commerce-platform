@@ -1,5 +1,7 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+from app.core.config import settings
 from app.api.auth import router as auth_router
 from app.api.businesses import router as businesses_router
 from app.api.stores import router as stores_router
@@ -20,6 +22,20 @@ app = FastAPI(
     title="Commerce Platform API",
     description="Multi-tenant commerce SaaS platform",
     version="0.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Cart-Session",
+        "X-Razorpay-Signature",
+        "x-razorpay-event-id",
+    ],
 )
 
 app.include_router(shipments_router)

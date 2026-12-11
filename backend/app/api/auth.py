@@ -9,6 +9,7 @@ from app.services.user_service import create_user
 from app.services.auth_service import authenticate_user
 
 from app.core.jwt import create_access_token
+from app.core.rate_limit import rate_limit_auth
 
 from app.api.dependencies import get_current_user
 
@@ -23,7 +24,8 @@ router = APIRouter(
 @router.post(
     "/register",
     response_model=UserResponse,
-    status_code=status.HTTP_201_CREATED
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_auth)],
 )
 def register_user(
     user_data: UserCreate,
@@ -39,7 +41,7 @@ def register_user(
             detail=str(error)
         )
         
-@router.post("/login")
+@router.post("/login", dependencies=[Depends(rate_limit_auth)])
 def login_user(
     login_data: UserLogin,
     db: Session = Depends(get_db)

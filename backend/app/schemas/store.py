@@ -5,9 +5,9 @@ from pydantic import BaseModel, Field
 class StoreCreate(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     slug: str = Field(min_length=2, max_length=150)
-    description: str | None = None
-    logo_url: str | None = None
-    banner_url: str | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    logo_url: str | None = Field(default=None, max_length=500)
+    banner_url: str | None = Field(default=None, max_length=500)
 
 
 class StoreResponse(BaseModel):
@@ -23,6 +23,6 @@ class StoreResponse(BaseModel):
 class StoreUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=150)
     slug: str | None = Field(default=None, min_length=2, max_length=150)
-    description: str | None = None
-    logo_url: str | None = None
-    banner_url: str | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    logo_url: str | None = Field(default=None, max_length=500)
+    banner_url: str | None = Field(default=None, max_length=500)

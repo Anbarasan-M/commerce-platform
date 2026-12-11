@@ -28,9 +28,9 @@ class PaymentResponse(BaseModel):
 
 
 class PaymentVerificationRequest(BaseModel):
-    razorpay_payment_id: str = Field(min_length=1)
-    razorpay_order_id: str = Field(min_length=1)
-    razorpay_signature: str = Field(min_length=1)
+    razorpay_payment_id: str = Field(min_length=1, max_length=255)
+    razorpay_order_id: str = Field(min_length=1, max_length=255)
+    razorpay_signature: str = Field(min_length=1, max_length=255)
 
 
 class PaymentListResponse(PaginatedResponse[PaymentResponse]):
