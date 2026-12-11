@@ -86,8 +86,12 @@ def process_pending_webhook_events(
     lease_renew_interval_seconds: float | None = None,
     session_factory: Callable[[], Session] | None = None,
     worker_id: str | None = None,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Claim and process due pending/retryable Razorpay webhook events."""
+    if stop_event is not None and stop_event.is_set():
+        return {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
+
     now = datetime.now(timezone.utc)
     lease_token = worker_id or f"worker-{uuid.uuid4().hex}"
 
@@ -168,7 +172,30 @@ def process_pending_webhook_events(
 
     counts = {"claimed": len(claimed_ids), "processed": 0, "ignored": 0, "failed": 0}
 
-    for event_pk in claimed_ids:
+    for idx, event_pk in enumerate(claimed_ids):
+        if stop_event is not None and stop_event.is_set():
+            remaining_ids = claimed_ids[idx:]
+            if remaining_ids:
+                db.execute(
+                    update(PaymentWebhookEvent)
+                    .where(
+                        PaymentWebhookEvent.id.in_(remaining_ids),
+                        PaymentWebhookEvent.status == "processing",
+                        PaymentWebhookEvent.lease_token == lease_token,
+                    )
+                    .values(
+                        status="pending",
+                        locked_until=None,
+                        lease_token=None,
+                    )
+                )
+                db.commit()
+                logger.info(
+                    "Graceful shutdown: released %d unstarted webhook events",
+                    len(remaining_ids),
+                )
+            break
+
         # Refresh the lease right before starting each event so earlier items
         # in the batch do not eat into this event's processing lease.
         renewed = renew_webhook_lease(
@@ -295,3 +322,40 @@ def process_pending_webhook_events(
             counts["failed"] += 1
 
     return counts
+
+
+def run_webhook_worker_loop(
+    *,
+    stop_event: threading.Event,
+    poll_interval_seconds: float = 5.0,
+    batch_size: int = 20,
+    max_attempts: int = 5,
+    lock_ttl_seconds: int = 300,
+    base_backoff_seconds: int = 60,
+    lease_renew_interval_seconds: float | None = 60.0,
+    session_factory: Callable[[], Session] = SessionLocal,
+    worker_id: str | None = None,
+) -> None:
+    """Continuously process pending webhooks until stop_event is set."""
+    while not stop_event.is_set():
+        db = session_factory()
+        try:
+            process_pending_webhook_events(
+                db,
+                batch_size=batch_size,
+                max_attempts=max_attempts,
+                lock_ttl_seconds=lock_ttl_seconds,
+                base_backoff_seconds=base_backoff_seconds,
+                lease_renew_interval_seconds=lease_renew_interval_seconds,
+                session_factory=session_factory,
+                worker_id=worker_id,
+                stop_event=stop_event,
+            )
+        except Exception:
+            logger.exception("Webhook worker loop iteration failed")
+            db.rollback()
+        finally:
+            db.close()
+
+        if stop_event.wait(poll_interval_seconds):
+            break

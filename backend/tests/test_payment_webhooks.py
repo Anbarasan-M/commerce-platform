@@ -10,6 +10,7 @@ from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.payment_webhook_worker import (
     process_pending_webhook_events,
     renew_webhook_lease,
+    run_webhook_worker_loop,
 )
 
 
@@ -1429,3 +1430,85 @@ def test_worker_lease_ownership_prevents_expired_worker_from_overwriting_new_own
     assert evt.status == "processed"
     assert evt.lease_token is None
     assert evt.locked_until is None
+
+
+def test_worker_graceful_shutdown_finishes_in_progress_and_releases_unstarted(
+    db_session,
+    monkeypatch,
+):
+    import threading
+    from app.services import payment_webhook_worker
+
+    now = datetime.now(timezone.utc)
+    evt_1 = PaymentWebhookEvent(
+        event_id="evt_gs_in_prog_1",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="pending",
+        attempt_count=0,
+        received_at=now - timedelta(seconds=20),
+    )
+    evt_2 = PaymentWebhookEvent(
+        event_id="evt_gs_unstarted_2",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="pending",
+        attempt_count=0,
+        received_at=now - timedelta(seconds=10),
+    )
+    db_session.add_all([evt_1, evt_2])
+    db_session.commit()
+
+    stop_event = threading.Event()
+    real_process = payment_webhook_worker.process_razorpay_webhook_event
+
+    def _signal_shutdown_mid_processing(db, event_id, payload):
+        # Shutdown signal arrives while evt_1 is already in progress.
+        stop_event.set()
+        return real_process(db=db, event_id=event_id, payload=payload)
+
+    monkeypatch.setattr(
+        payment_webhook_worker,
+        "process_razorpay_webhook_event",
+        _signal_shutdown_mid_processing,
+    )
+
+    counts = process_pending_webhook_events(db_session, stop_event=stop_event)
+    assert counts == {"claimed": 2, "processed": 0, "ignored": 1, "failed": 0}
+
+    db_session.refresh(evt_1)
+    db_session.refresh(evt_2)
+    assert evt_1.status == "ignored"
+    assert evt_1.lease_token is None
+    assert evt_2.status == "pending"
+    assert evt_2.lease_token is None
+    assert evt_2.locked_until is None
+
+    # Pre-set stop_event prevents claiming any new events
+    assert process_pending_webhook_events(db_session, stop_event=stop_event) == {
+        "claimed": 0,
+        "processed": 0,
+        "ignored": 0,
+        "failed": 0,
+    }
+
+
+def test_worker_loop_stops_claiming_on_stop_event():
+    import threading
+    from tests.conftest import TestingSessionLocal
+
+    stop_event = threading.Event()
+    t = threading.Thread(
+        target=run_webhook_worker_loop,
+        kwargs={
+            "stop_event": stop_event,
+            "poll_interval_seconds": 0.02,
+            "lease_renew_interval_seconds": None,
+            "session_factory": TestingSessionLocal,
+        },
+        daemon=True,
+    )
+    t.start()
+    stop_event.set()
+    t.join(timeout=1.0)
+    assert not t.is_alive()
