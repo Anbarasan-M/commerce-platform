@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import uuid
 
+import pytest
+
 from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.payment import Payment
@@ -235,8 +237,8 @@ def test_run_reconciliation_isolates_failures_logs_errors_and_summarizes(
     summary = run_reconciliation(db_session)
 
     assert summary == {
-        "payments": {"checked": 3, "reconciled": 1, "unchanged": 1, "failed": 1},
-        "refunds": {"checked": 3, "reconciled": 1, "unchanged": 1, "failed": 1},
+        "payments": {"checked": 3, "reconciled": 1, "unchanged": 1, "mismatch": 0, "failed": 1},
+        "refunds": {"checked": 3, "reconciled": 1, "unchanged": 1, "mismatch": 0, "failed": 1},
     }
 
     db_session.refresh(p_rec)
@@ -269,3 +271,214 @@ def test_run_reconciliation_isolates_failures_logs_errors_and_summarizes(
     )
     assert r_fail_log.outcome == "failed"
     assert "Refund amount mismatch" in r_fail_log.error_message
+
+
+def test_run_reconciliation_empty_candidates_returns_zero_counts(db_session):
+    summary = run_reconciliation(db_session)
+    assert summary == {
+        "payments": {"checked": 0, "reconciled": 0, "unchanged": 0, "mismatch": 0, "failed": 0},
+        "refunds": {"checked": 0, "reconciled": 0, "unchanged": 0, "mismatch": 0, "failed": 0},
+    }
+
+
+def test_run_reconciliation_gateway_timeout_records_failure_and_continues(
+    client,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    order, business, store = _seed_order(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+    )
+    stale_time = datetime.now(timezone.utc) - timedelta(minutes=25)
+
+    p_timeout = Payment(
+        order_id=order.id, business_id=business.id, store_id=store.id,
+        payment_number="PAY-TO-1", provider="razorpay",
+        provider_order_id="ord_to_1", provider_payment_id="pay_to_1",
+        amount=Decimal("500.00"), currency="INR",
+        status="pending", updated_at=stale_time - timedelta(minutes=2),
+    )
+    p_ok = Payment(
+        order_id=order.id, business_id=business.id, store_id=store.id,
+        payment_number="PAY-TO-2", provider="razorpay",
+        provider_order_id="ord_to_2", provider_payment_id="pay_to_2",
+        amount=Decimal("500.00"), currency="INR",
+        status="pending", updated_at=stale_time,
+    )
+    db_session.add_all([p_timeout, p_ok])
+    db_session.commit()
+
+    def _fake_fetch(pid):
+        if pid == "pay_to_1":
+            raise TimeoutError("Razorpay gateway read timed out")
+        return {"id": pid, "order_id": "ord_to_2", "amount": 50000, "currency": "INR", "status": "captured"}
+
+    monkeypatch.setattr(
+        "app.services.payment_reconciliation_service.fetch_razorpay_payment",
+        _fake_fetch,
+    )
+
+    summary = run_reconciliation(db_session)
+    assert summary["payments"] == {
+        "checked": 2, "reconciled": 1, "unchanged": 0, "mismatch": 0, "failed": 1
+    }
+
+    db_session.refresh(p_timeout)
+    db_session.refresh(p_ok)
+    assert p_timeout.status == "pending"
+    assert p_ok.status == "captured"
+
+    fail_log = (
+        db_session.query(ReconciliationLog)
+        .filter(ReconciliationLog.entity_id == p_timeout.id)
+        .one()
+    )
+    assert fail_log.outcome == "failed"
+    assert "timed out" in fail_log.error_message
+
+
+def test_run_reconciliation_mismatch_response_increments_mismatch_count(
+    db_session,
+    monkeypatch,
+):
+    fake_payment_id = uuid.uuid4()
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.get_stale_payment_candidates",
+        lambda db, **kwargs: [(fake_payment_id, "failed")],
+    )
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.get_stale_refund_candidates",
+        lambda db, **kwargs: [],
+    )
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.reconcile_payment",
+        lambda db, pid: {
+            "result": "mismatch",
+            "message": "Terminal payment status preserved",
+            "payment_id": str(pid),
+            "reconciliation_required": True,
+        },
+    )
+
+    summary = run_reconciliation(db_session)
+    assert summary["payments"] == {
+        "checked": 1, "reconciled": 0, "unchanged": 0, "mismatch": 1, "failed": 0
+    }
+
+
+def test_run_reconciliation_repeated_run_produces_no_duplicate_updates(
+    client,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    order, business, store = _seed_order(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+    )
+    stale_time = datetime.now(timezone.utc) - timedelta(minutes=25)
+    payment = Payment(
+        order_id=order.id, business_id=business.id, store_id=store.id,
+        payment_number="PAY-REP-1", provider="razorpay",
+        provider_order_id="ord_rep_1", provider_payment_id="pay_rep_1",
+        amount=Decimal("500.00"), currency="INR",
+        status="pending", updated_at=stale_time,
+    )
+    db_session.add(payment)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "app.services.payment_reconciliation_service.fetch_razorpay_payment",
+        lambda pid: {"id": pid, "order_id": "ord_rep_1", "amount": 50000, "currency": "INR", "status": "captured"},
+    )
+
+    first = run_reconciliation(db_session)
+    assert first["payments"]["reconciled"] == 1
+
+    second = run_reconciliation(db_session)
+    assert second["payments"] == {
+        "checked": 0, "reconciled": 0, "unchanged": 0, "mismatch": 0, "failed": 0
+    }
+
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert payment.status == "captured"
+    assert order.payment_status == "paid"
+    assert (
+        db_session.query(ReconciliationLog)
+        .filter(ReconciliationLog.entity_id == payment.id)
+        .count()
+        == 1
+    )
+
+
+def test_run_reconciliation_failure_log_persists_after_business_rollback(
+    client,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    order, business, store = _seed_order(
+        client, db_session, create_user, create_business_with_membership,
+        create_store, create_product, create_variant,
+    )
+    stale_time = datetime.now(timezone.utc) - timedelta(minutes=25)
+    payment = Payment(
+        order_id=order.id, business_id=business.id, store_id=store.id,
+        payment_number="PAY-RB-1", provider="razorpay",
+        provider_order_id="ord_rb_1", provider_payment_id="pay_rb_1",
+        amount=Decimal("500.00"), currency="INR",
+        status="pending", updated_at=stale_time,
+    )
+    db_session.add(payment)
+    db_session.commit()
+
+    def _mutate_then_crash(db, pid):
+        p = db.get(Payment, pid)
+        p.status = "captured"
+        db.flush()
+        raise RuntimeError("Simulated DB error mid-reconciliation")
+
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.reconcile_payment",
+        _mutate_then_crash,
+    )
+
+    summary = run_reconciliation(db_session)
+    assert summary["payments"]["failed"] == 1
+
+    db_session.refresh(payment)
+    assert payment.status == "pending"
+
+    log = (
+        db_session.query(ReconciliationLog)
+        .filter(ReconciliationLog.entity_id == payment.id)
+        .one()
+    )
+    assert log.outcome == "failed"
+    assert log.local_status_before == "pending"
+    assert log.local_status_after == "pending"
+    assert "Simulated DB error mid-reconciliation" in log.error_message
+
+
+def test_run_reconciliation_invalid_batch_size_raises_value_error(db_session):
+    for bad_size in (0, -1, -50):
+        with pytest.raises(ValueError, match="payment_batch_size must be greater than 0"):
+            run_reconciliation(db_session, payment_batch_size=bad_size)
+
+        with pytest.raises(ValueError, match="refund_batch_size must be greater than 0"):
+            run_reconciliation(db_session, refund_batch_size=bad_size)

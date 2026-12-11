@@ -81,6 +81,7 @@ def reconcile_payment(
 
         if len(matching_payments) != 1:
             return {
+                "result": "unchanged",
                 "message": "Unable to uniquely identify gateway payment",
                 "payment_id": str(payment.id),
                 "matches": len(matching_payments),
@@ -137,6 +138,7 @@ def reconcile_payment(
                 result="unchanged",
             )
             return {
+                "result": "unchanged",
                 "message": "Payment already reconciled",
                 "payment_id": str(payment.id),
                 "status": payment.status,
@@ -153,6 +155,7 @@ def reconcile_payment(
             result="mismatch",
         )
         return {
+            "result": "mismatch",
             "message": "Terminal payment status preserved",
             "payment_id": str(payment.id),
             "local_status": payment.status,
@@ -181,6 +184,7 @@ def reconcile_payment(
             result="unchanged",
         )
         return {
+            "result": "unchanged",
             "message": "Gateway payment is not in a final state",
             "payment_id": str(payment.id),
             "gateway_status": gateway_status,
@@ -221,6 +225,7 @@ def reconcile_payment(
     db.flush()
 
     return {
+        "result": "reconciled",
         "message": "Payment reconciled successfully",
         "payment_id": str(payment.id),
         "local_status": payment.status,

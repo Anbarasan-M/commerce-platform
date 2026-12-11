@@ -100,6 +100,7 @@ def reconcile_refund(
                 result="unchanged",
             )
             return {
+                "result": "unchanged",
                 "message": "Refund already reconciled",
                 "refund_id": str(refund.id),
                 "status": refund.status,
@@ -116,6 +117,7 @@ def reconcile_refund(
             result="mismatch",
         )
         return {
+            "result": "mismatch",
             "message": "Terminal refund status preserved",
             "refund_id": str(refund.id),
             "local_status": refund.status,
@@ -136,6 +138,7 @@ def reconcile_refund(
             result="unchanged",
         )
         return {
+            "result": "unchanged",
             "message": "Refund is still pending at gateway",
             "refund_id": str(refund.id),
             "local_status": refund.status,
@@ -174,6 +177,7 @@ def reconcile_refund(
     db.flush()
 
     return {
+        "result": "reconciled",
         "message": "Refund reconciled successfully",
         "refund_id": str(refund.id),
         "local_status": refund.status,

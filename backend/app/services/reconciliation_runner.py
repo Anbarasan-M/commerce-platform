@@ -31,6 +31,8 @@ def get_stale_payment_candidates(
     batch_size: int = DEFAULT_PAYMENT_BATCH_SIZE,
 ) -> list[tuple]:
     """Return (payment_id, status) pairs for stale unresolved Razorpay payments."""
+    if batch_size <= 0:
+        raise ValueError("payment_batch_size must be greater than 0")
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)
     return db.execute(
         select(Payment.id, Payment.status)
@@ -52,6 +54,8 @@ def get_stale_refund_candidates(
     batch_size: int = DEFAULT_REFUND_BATCH_SIZE,
 ) -> list[tuple]:
     """Return (refund_id, status) pairs for stale unresolved Razorpay refunds."""
+    if batch_size <= 0:
+        raise ValueError("refund_batch_size must be greater than 0")
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)
     return db.execute(
         select(Refund.id, Refund.status)
@@ -72,13 +76,13 @@ def _run_entity_batch(
     entity_type: str,
     candidates: list[tuple],
     reconcile_fn: Callable,
-    success_message: str,
 ) -> dict:
     """Reconcile each candidate in its own transaction with failure isolation."""
     summary = {
         "checked": len(candidates),
         "reconciled": 0,
         "unchanged": 0,
+        "mismatch": 0,
         "failed": 0,
     }
 
@@ -87,8 +91,13 @@ def _run_entity_batch(
             outcome = reconcile_fn(db, entity_id)
             db.commit()
 
-            if outcome.get("message") == success_message:
+            result = outcome.get("result")
+            if result == "reconciled":
                 summary["reconciled"] += 1
+            elif result == "unchanged":
+                summary["unchanged"] += 1
+            elif result == "mismatch":
+                summary["mismatch"] += 1
             else:
                 summary["unchanged"] += 1
 
@@ -145,7 +154,6 @@ def run_reconciliation(
         entity_type="payment",
         candidates=payment_candidates,
         reconcile_fn=reconcile_payment,
-        success_message="Payment reconciled successfully",
     )
 
     refund_candidates = get_stale_refund_candidates(
@@ -158,7 +166,6 @@ def run_reconciliation(
         entity_type="refund",
         candidates=refund_candidates,
         reconcile_fn=reconcile_refund,
-        success_message="Refund reconciled successfully",
     )
 
     return {
