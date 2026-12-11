@@ -1,7 +1,9 @@
 from sqlalchemy.orm import Session
 
 from app.models.user import User
-from app.core.security import verify_password
+from app.core.security import hash_password, verify_password
+
+_DUMMY_PASSWORD_HASH = hash_password("timing-mitigation-dummy-password")
 
 
 def authenticate_user(
@@ -17,6 +19,7 @@ def authenticate_user(
     ).first()
 
     if user is None:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         return None
 
     if not verify_password(password, user.password_hash):

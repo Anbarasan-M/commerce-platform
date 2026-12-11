@@ -6,7 +6,7 @@ class UserCreate(BaseModel):
     first_name: str = Field(min_length=1, max_length=100)
     last_name: str | None = Field(default=None, max_length=100)
     email: EmailStr
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=8, max_length=128)
     phone: str | None = Field(default=None, max_length=30)
 
 class UserResponse(BaseModel):
@@ -20,4 +20,4 @@ class UserResponse(BaseModel):
     
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=1, max_length=128)

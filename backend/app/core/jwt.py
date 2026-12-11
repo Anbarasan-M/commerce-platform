@@ -6,13 +6,16 @@ from app.core.config import settings
 
 
 def create_access_token(user_id: str) -> str:
-    expires_at = datetime.now(timezone.utc) + timedelta(
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(
         minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
     )
 
     payload = {
         "sub": user_id,
-        "exp": expires_at
+        "type": "access",
+        "iat": now,
+        "exp": expires_at,
     }
 
     token = jwt.encode(
@@ -23,13 +26,18 @@ def create_access_token(user_id: str) -> str:
 
     return token
 
+
 def decode_access_token(token: str) -> dict | None:
     try:
         payload = jwt.decode(
             token,
             settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM]
+            algorithms=[settings.JWT_ALGORITHM],
+            options={"require": ["exp", "sub"]},
         )
+
+        if payload.get("type") != "access":
+            return None
 
         return payload
 

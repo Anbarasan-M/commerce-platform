@@ -119,3 +119,129 @@ def test_get_me_inactive_user_returns_401(
 
     response = client.get("/auth/me", headers=auth_headers(user))
     assert response.status_code == 401
+
+
+def test_password_hashing_uses_salted_argon2_and_verifies():
+    from app.core.security import hash_password, verify_password
+
+    h1 = hash_password("StrongPassword123!")
+    h2 = hash_password("StrongPassword123!")
+
+    assert h1.startswith("$argon2")
+    assert h1 != h2
+    assert verify_password("StrongPassword123!", h1) is True
+    assert verify_password("WrongPassword123!", h1) is False
+
+
+def test_jwt_rejects_expired_token(client: TestClient, create_user):
+    from datetime import datetime, timedelta, timezone
+    import jwt
+
+    from app.core.config import settings
+    from app.core.jwt import decode_access_token
+
+    user = create_user(email="expired@example.com")
+    expired_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "type": "access",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=1),
+        },
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM,
+    )
+
+    assert decode_access_token(expired_token) is None
+    resp = client.get("/auth/me", headers={"Authorization": f"Bearer {expired_token}"})
+    assert resp.status_code == 401
+
+
+def test_jwt_rejects_token_missing_exp_or_wrong_type(client: TestClient, create_user):
+    from datetime import datetime, timedelta, timezone
+    import jwt
+
+    from app.core.config import settings
+    from app.core.jwt import decode_access_token
+
+    user = create_user(email="claims@example.com")
+
+    token_no_exp = jwt.encode(
+        {"sub": str(user.id), "type": "access"},
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM,
+    )
+    assert decode_access_token(token_no_exp) is None
+    assert (
+        client.get("/auth/me", headers={"Authorization": f"Bearer {token_no_exp}"}).status_code
+        == 401
+    )
+
+    refresh_like_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "type": "refresh",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+        },
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM,
+    )
+    assert decode_access_token(refresh_like_token) is None
+    assert (
+        client.get(
+            "/auth/me", headers={"Authorization": f"Bearer {refresh_like_token}"}
+        ).status_code
+        == 401
+    )
+
+
+def test_jwt_rejects_tampered_and_wrong_secret_tokens(client: TestClient, create_user):
+    from datetime import datetime, timedelta, timezone
+    import jwt
+
+    from app.core.config import settings
+    from app.core.jwt import create_access_token, decode_access_token
+
+    user = create_user(email="tamper@example.com")
+    valid_token = create_access_token(str(user.id))
+    parts = valid_token.split(".")
+    tampered_token = f"{parts[0]}.{parts[1]}.tamperedsig"
+    assert decode_access_token(tampered_token) is None
+
+    wrong_secret_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "type": "access",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+        },
+        "completely-different-secret-key",
+        algorithm=settings.JWT_ALGORITHM,
+    )
+    assert decode_access_token(wrong_secret_token) is None
+    assert (
+        client.get(
+            "/auth/me", headers={"Authorization": f"Bearer {wrong_secret_token}"}
+        ).status_code
+        == 401
+    )
+
+
+def test_register_and_login_reject_oversized_password_422(client: TestClient):
+    oversized = "A" * 129
+    reg_resp = client.post(
+        "/auth/register",
+        json={
+            "first_name": "Alice",
+            "email": "oversized@example.com",
+            "password": oversized,
+        },
+    )
+    assert reg_resp.status_code == 422
+
+    login_resp = client.post(
+        "/auth/login",
+        json={
+            "email": "oversized@example.com",
+            "password": oversized,
+        },
+    )
+    assert login_resp.status_code == 422
