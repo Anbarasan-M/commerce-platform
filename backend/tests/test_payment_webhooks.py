@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -5,6 +6,8 @@ import json
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
+from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.services.payment_webhook_worker import process_pending_webhook_events
 
 
 def test_invalid_webhook_signature(client: TestClient):
@@ -40,6 +43,7 @@ def test_invalid_webhook_signature(client: TestClient):
 
 def test_valid_signature_reaches_webhook_handler(
     client: TestClient,
+    db_session,
     monkeypatch,
 ):
 
@@ -82,10 +86,24 @@ def test_valid_signature_reaches_webhook_handler(
         },
     )
 
-    # This test assumes the payment referenced by the payload
-    # does not exist in the test database.
-    assert response.status_code == 400
-    assert response.json()["detail"] == "Payment record not found"
+    # Valid signature enqueues event for asynchronous processing
+    assert response.status_code == 200
+    assert response.json()["message"] == "Webhook accepted for processing"
+    assert response.json()["status"] == "pending"
+
+    # Worker fails gracefully when referenced payment does not exist
+    counts = process_pending_webhook_events(db_session)
+    assert counts["claimed"] == 1
+    assert counts["failed"] == 1
+    evt = (
+        db_session.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.event_id == "evt_test456")
+        .one()
+    )
+    assert evt.status == "failed"
+    assert evt.attempt_count == 1
+    assert evt.processing_error == "Payment record not found"
+    assert evt.next_retry_at is not None
 
 
 
@@ -190,7 +208,16 @@ def test_webhook_payment_captured_updates_payment_and_order_and_ignores_duplicat
 
     resp = client.post("/webhooks/razorpay", content=raw_body, headers=headers)
     assert resp.status_code == 200
-    assert resp.json()["message"] == "Webhook processed successfully"
+    assert resp.json()["message"] == "Webhook accepted for processing"
+    assert resp.json()["status"] == "pending"
+
+    # Duplicate event_id is ignored idempotently before or after processing
+    dup = client.post("/webhooks/razorpay", content=raw_body, headers=headers)
+    assert dup.status_code == 200
+    assert dup.json()["message"] == "Duplicate webhook ignored"
+
+    counts = process_pending_webhook_events(db_session)
+    assert counts["processed"] == 1
 
     db_session.refresh(payment)
     db_session.refresh(order)
@@ -199,10 +226,13 @@ def test_webhook_payment_captured_updates_payment_and_order_and_ignores_duplicat
     assert payment.payment_method == "upi"
     assert order.payment_status == "paid"
 
-    # Duplicate event_id is ignored idempotently
-    dup = client.post("/webhooks/razorpay", content=raw_body, headers=headers)
-    assert dup.status_code == 200
-    assert dup.json()["message"] == "Duplicate webhook ignored"
+    evt = (
+        db_session.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.event_id == "evt_wh_cap_1")
+        .one()
+    )
+    assert evt.status == "processed"
+    assert evt.processed_at is not None
 
 
 def test_webhook_payment_failed_and_amount_mismatch(
@@ -300,10 +330,19 @@ def test_webhook_payment_failed_and_amount_mismatch(
             "x-razorpay-event-id": "evt_bad_amt",
         },
     )
-    assert bad_resp.status_code == 400
-    assert bad_resp.json()["detail"] == "Payment amount mismatch"
+    assert bad_resp.status_code == 200
+    assert bad_resp.json()["status"] == "pending"
+    counts = process_pending_webhook_events(db_session)
+    assert counts["failed"] == 1
+    bad_evt = (
+        db_session.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.event_id == "evt_bad_amt")
+        .one()
+    )
+    assert bad_evt.status == "failed"
+    assert bad_evt.processing_error == "Payment amount mismatch"
 
-    # payment.failed -> 200 and marks payment failed
+    # payment.failed -> enqueues 200, worker marks payment failed
     fail_body = json.dumps(
         {
             "event": "payment.failed",
@@ -331,6 +370,8 @@ def test_webhook_payment_failed_and_amount_mismatch(
         },
     )
     assert fail_resp.status_code == 200
+    counts = process_pending_webhook_events(db_session, max_attempts=1)
+    assert counts["processed"] == 1
     db_session.refresh(payment)
     assert payment.status == "failed"
     assert payment.failure_reason == "Bank declined"
@@ -449,6 +490,7 @@ def test_webhook_refund_created_via_receipt_and_processed_updates_payment(
         },
     )
     assert created_resp.status_code == 200
+    assert process_pending_webhook_events(db_session)["processed"] == 1
     db_session.refresh(refund)
     assert refund.provider_refund_id == "rfnd_wh_1"
     assert refund.status == "processing"
@@ -481,7 +523,7 @@ def test_webhook_refund_created_via_receipt_and_processed_updates_payment(
         },
     )
     assert proc_resp.status_code == 200
-    assert proc_resp.json()["payment_status"] == "partially_refunded"
+    assert process_pending_webhook_events(db_session)["processed"] == 1
 
     db_session.refresh(refund)
     db_session.refresh(payment)
@@ -515,5 +557,94 @@ def test_webhook_refund_created_via_receipt_and_processed_updates_payment(
         },
     )
     assert conflict_resp.status_code == 200
-    assert conflict_resp.json()["message"] == "Conflicting terminal refund event ignored"
-    assert conflict_resp.json()["reconciliation_required"] is True
+    assert process_pending_webhook_events(db_session)["processed"] == 1
+    db_session.refresh(refund)
+    assert refund.status == "processed"
+
+
+def test_worker_ignores_unsupported_event_and_skips_locked_and_exhausted_events(
+    db_session,
+):
+    now = datetime.now(timezone.utc)
+    unsupported = PaymentWebhookEvent(
+        event_id="evt_worker_ignored",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="pending",
+        attempt_count=0,
+        received_at=now,
+    )
+    locked = PaymentWebhookEvent(
+        event_id="evt_worker_locked",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="pending",
+        attempt_count=0,
+        locked_until=now + timedelta(minutes=5),
+        received_at=now,
+    )
+    exhausted = PaymentWebhookEvent(
+        event_id="evt_worker_exhausted",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="failed",
+        attempt_count=5,
+        next_retry_at=now - timedelta(minutes=1),
+        received_at=now,
+    )
+    db_session.add_all([unsupported, locked, exhausted])
+    db_session.commit()
+
+    counts = process_pending_webhook_events(db_session, max_attempts=5)
+    assert counts == {"claimed": 1, "processed": 0, "ignored": 1, "failed": 0}
+
+    db_session.refresh(unsupported)
+    db_session.refresh(locked)
+    db_session.refresh(exhausted)
+    assert unsupported.status == "ignored"
+    assert unsupported.processed_at is not None
+    assert unsupported.locked_until is None
+    assert locked.status == "pending"
+    assert exhausted.status == "failed"
+    assert exhausted.attempt_count == 5
+
+
+def test_worker_retries_due_failed_event_and_respects_backoff(
+    db_session,
+):
+    now = datetime.now(timezone.utc)
+    due_event = PaymentWebhookEvent(
+        event_id="evt_worker_retry_due",
+        event_type="payment.captured",
+        payload={
+            "event": "payment.captured",
+            "payload": {"payment": {"entity": {"id": "pay_missing", "order_id": "ord_missing"}}},
+        },
+        status="failed",
+        attempt_count=1,
+        next_retry_at=now - timedelta(seconds=10),
+        received_at=now,
+    )
+    future_event = PaymentWebhookEvent(
+        event_id="evt_worker_retry_future",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="failed",
+        attempt_count=1,
+        next_retry_at=now + timedelta(minutes=10),
+        received_at=now,
+    )
+    db_session.add_all([due_event, future_event])
+    db_session.commit()
+
+    counts = process_pending_webhook_events(
+        db_session, max_attempts=3, base_backoff_seconds=30
+    )
+    assert counts == {"claimed": 1, "processed": 0, "ignored": 0, "failed": 1}
+
+    db_session.refresh(due_event)
+    db_session.refresh(future_event)
+    assert due_event.attempt_count == 2
+    assert due_event.status == "failed"
+    assert due_event.next_retry_at is not None
+    assert future_event.attempt_count == 1

@@ -17,6 +17,7 @@ from app.models.order_item import OrderItem
 from app.models.payment import Payment
 from app.models.refund import Refund
 from app.models.returns import Return, ReturnItem
+from app.services.payment_webhook_worker import process_pending_webhook_events
 from app.models.shipment import Shipment, ShipmentItem
 from app.schemas.returns import (
     ReturnApproval,
@@ -1397,6 +1398,7 @@ def test_return_to_refund_webhook_lifecycle(
         },
     )
     assert pay_wh_resp.status_code == 200
+    assert process_pending_webhook_events(db_session)["processed"] == 1
 
     # ---------------------------------------------------------
     # 5. Confirm and move order to processing
@@ -1570,6 +1572,7 @@ def test_return_to_refund_webhook_lifecycle(
         },
     )
     assert webhook_resp.status_code == 200
+    assert process_pending_webhook_events(db_session)["processed"] == 1
 
     # ---------------------------------------------------------
     # 14. Verify final state

@@ -107,3 +107,8 @@ def fetch_razorpay_refund(refund_id: str):
     client = get_razorpay_client()
 
     return client.refund.fetch(refund_id)
+
+def fetch_razorpay_order_payments(razorpay_order_id: str):
+    client = get_razorpay_client()
+
+    return client.order.payments(razorpay_order_id)

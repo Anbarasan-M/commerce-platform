@@ -12,6 +12,7 @@ from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.payment import Payment
 from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.services.payment_webhook_worker import process_pending_webhook_events
 
 
 _SHIPPING_ADDRESS = {
@@ -532,7 +533,11 @@ def test_checkout_to_payment_capture_webhook_lifecycle(
         },
     )
     assert wh_resp.status_code == 200
-    assert wh_resp.json()["message"] == "Webhook processed successfully"
+    assert wh_resp.json()["message"] == "Webhook accepted for processing"
+    assert wh_resp.json()["status"] == "pending"
+
+    counts = process_pending_webhook_events(db_session)
+    assert counts["processed"] == 1
 
     # 7. Verify the final database state.
     db_session.expire_all()
