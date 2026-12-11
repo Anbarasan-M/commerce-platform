@@ -1305,9 +1305,14 @@ def test_worker_renews_lease_during_long_running_processing(
     renew_calls = {"count": 0}
     real_renew = payment_webhook_worker.renew_webhook_lease
 
-    def _tracked_renew(db, event_pk, *, lock_ttl_seconds=300):
+    def _tracked_renew(db, event_pk, *, lock_ttl_seconds=300, lease_token=None):
         renew_calls["count"] += 1
-        return real_renew(db, event_pk, lock_ttl_seconds=lock_ttl_seconds)
+        return real_renew(
+            db,
+            event_pk,
+            lock_ttl_seconds=lock_ttl_seconds,
+            lease_token=lease_token,
+        )
 
     real_process = payment_webhook_worker.process_razorpay_webhook_event
 
@@ -1335,3 +1340,92 @@ def test_worker_renews_lease_during_long_running_processing(
     assert evt.status == "processed"
     assert evt.locked_until is None
     assert payment.status == "captured"
+
+
+def test_renew_webhook_lease_requires_matching_lease_token(db_session):
+    now = datetime.now(timezone.utc)
+    initial_expiry = now + timedelta(seconds=10)
+    evt = PaymentWebhookEvent(
+        event_id="evt_token_renew_1",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="processing",
+        attempt_count=0,
+        locked_until=initial_expiry,
+        lease_token="worker-a",
+        received_at=now,
+    )
+    db_session.add(evt)
+    db_session.commit()
+
+    # Wrong token cannot renew
+    assert (
+        renew_webhook_lease(
+            db_session, evt.id, lock_ttl_seconds=300, lease_token="worker-b"
+        )
+        is None
+    )
+    db_session.refresh(evt)
+    assert evt.locked_until.replace(tzinfo=None) == initial_expiry.replace(tzinfo=None)
+
+    # Matching token renews
+    extended = renew_webhook_lease(
+        db_session, evt.id, lock_ttl_seconds=300, lease_token="worker-a"
+    )
+    assert extended is not None
+    db_session.refresh(evt)
+    assert evt.locked_until.replace(tzinfo=None) > initial_expiry.replace(tzinfo=None)
+
+
+def test_worker_lease_ownership_prevents_expired_worker_from_overwriting_new_owner(
+    db_session,
+    monkeypatch,
+):
+    from sqlalchemy import update as sa_update
+    from app.services import payment_webhook_worker
+
+    now = datetime.now(timezone.utc)
+    evt = PaymentWebhookEvent(
+        event_id="evt_lease_ownership_1",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="pending",
+        attempt_count=0,
+        received_at=now,
+    )
+    db_session.add(evt)
+    db_session.commit()
+
+    real_process = payment_webhook_worker.process_razorpay_webhook_event
+
+    def _slow_worker_a_overtaken_by_worker_b(db, event_id, payload):
+        # Simulate Worker A stalling past its TTL and Worker B taking over
+        # and completing the event with its own lease_token.
+        db.execute(
+            sa_update(PaymentWebhookEvent)
+            .where(PaymentWebhookEvent.id == evt.id)
+            .values(
+                status="processed",
+                lease_token=None,
+                locked_until=None,
+                processed_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+        return real_process(db=db, event_id=event_id, payload=payload)
+
+    monkeypatch.setattr(
+        payment_webhook_worker,
+        "process_razorpay_webhook_event",
+        _slow_worker_a_overtaken_by_worker_b,
+    )
+
+    # Worker A finishes with "ignored" for order.paid, but must NOT overwrite
+    # Worker B's "processed" result because Worker A lost lease ownership.
+    counts = process_pending_webhook_events(db_session, worker_id="worker-a")
+    assert counts == {"claimed": 1, "processed": 0, "ignored": 0, "failed": 0}
+
+    db_session.refresh(evt)
+    assert evt.status == "processed"
+    assert evt.lease_token is None
+    assert evt.locked_until is None

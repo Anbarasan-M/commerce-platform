@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import threading
 from typing import Callable
+import uuid
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
@@ -18,15 +19,20 @@ def renew_webhook_lease(
     event_pk,
     *,
     lock_ttl_seconds: int = 300,
+    lease_token: str | None = None,
 ) -> datetime | None:
     """Extend locked_until for an active processing webhook event."""
     new_expiry = datetime.now(timezone.utc) + timedelta(seconds=lock_ttl_seconds)
+    conditions = [
+        PaymentWebhookEvent.id == event_pk,
+        PaymentWebhookEvent.status == "processing",
+    ]
+    if lease_token is not None:
+        conditions.append(PaymentWebhookEvent.lease_token == lease_token)
+
     result = db.execute(
         update(PaymentWebhookEvent)
-        .where(
-            PaymentWebhookEvent.id == event_pk,
-            PaymentWebhookEvent.status == "processing",
-        )
+        .where(*conditions)
         .values(locked_until=new_expiry)
     )
     db.commit()
@@ -39,6 +45,7 @@ def _start_lease_heartbeat(
     lock_ttl_seconds: int,
     renew_interval_seconds: float,
     session_factory: Callable[[], Session],
+    lease_token: str,
 ) -> tuple[threading.Event, threading.Thread]:
     """Start a background heartbeat thread that renews an event's lease."""
     stop_event = threading.Event()
@@ -51,6 +58,7 @@ def _start_lease_heartbeat(
                     hb_db,
                     event_pk,
                     lock_ttl_seconds=lock_ttl_seconds,
+                    lease_token=lease_token,
                 )
                 if renewed is None:
                     break
@@ -77,9 +85,11 @@ def process_pending_webhook_events(
     base_backoff_seconds: int = 60,
     lease_renew_interval_seconds: float | None = None,
     session_factory: Callable[[], Session] | None = None,
+    worker_id: str | None = None,
 ) -> dict:
     """Claim and process due pending/retryable Razorpay webhook events."""
     now = datetime.now(timezone.utc)
+    lease_token = worker_id or f"worker-{uuid.uuid4().hex}"
 
     # Transition expired processing leases that already exhausted max_attempts
     # to a terminal failed state so they do not stay stuck in processing.
@@ -101,6 +111,7 @@ def process_pending_webhook_events(
         for expired_event in exhausted_expired:
             expired_event.status = "failed"
             expired_event.locked_until = None
+            expired_event.lease_token = None
             expired_event.next_retry_at = None
             if not expired_event.processing_error:
                 expired_event.processing_error = (
@@ -150,6 +161,7 @@ def process_pending_webhook_events(
     for event in claimed_events:
         event.status = "processing"
         event.locked_until = lock_expiry
+        event.lease_token = lease_token
         claimed_ids.append(event.id)
 
     db.commit()
@@ -159,7 +171,14 @@ def process_pending_webhook_events(
     for event_pk in claimed_ids:
         # Refresh the lease right before starting each event so earlier items
         # in the batch do not eat into this event's processing lease.
-        renew_webhook_lease(db, event_pk, lock_ttl_seconds=lock_ttl_seconds)
+        renewed = renew_webhook_lease(
+            db,
+            event_pk,
+            lock_ttl_seconds=lock_ttl_seconds,
+            lease_token=lease_token,
+        )
+        if renewed is None:
+            continue
 
         event = db.get(PaymentWebhookEvent, event_pk)
         if not event:
@@ -179,6 +198,7 @@ def process_pending_webhook_events(
                     lock_ttl_seconds=lock_ttl_seconds,
                     renew_interval_seconds=lease_renew_interval_seconds,
                     session_factory=hb_factory,
+                    lease_token=lease_token,
                 )
 
         try:
@@ -196,13 +216,33 @@ def process_pending_webhook_events(
             if final_status not in {"processed", "ignored"}:
                 final_status = "processed"
 
-            event.status = final_status
-            event.processed_at = datetime.now(timezone.utc)
-            event.locked_until = None
-            event.processing_error = None
-            event.next_retry_at = None
-            db.commit()
+            # Only finalize if this worker still owns the lease.
+            updated = db.execute(
+                update(PaymentWebhookEvent)
+                .where(
+                    PaymentWebhookEvent.id == event_pk,
+                    PaymentWebhookEvent.status == "processing",
+                    PaymentWebhookEvent.lease_token == lease_token,
+                )
+                .values(
+                    status=final_status,
+                    processed_at=datetime.now(timezone.utc),
+                    locked_until=None,
+                    lease_token=None,
+                    processing_error=None,
+                    next_retry_at=None,
+                )
+            )
+            if updated.rowcount == 0:
+                logger.warning(
+                    "Lost lease ownership for webhook event %s (%s); rolling back",
+                    event.event_id,
+                    event_pk,
+                )
+                db.rollback()
+                continue
 
+            db.commit()
             counts[final_status] += 1
 
         except Exception as exc:
@@ -219,21 +259,37 @@ def process_pending_webhook_events(
             db.rollback()
 
             failed_event = db.get(PaymentWebhookEvent, event_pk)
-            if failed_event:
+            if (
+                failed_event
+                and failed_event.status == "processing"
+                and failed_event.lease_token == lease_token
+            ):
                 fail_now = datetime.now(timezone.utc)
-                failed_event.attempt_count += 1
-                failed_event.status = "failed"
-                failed_event.processing_error = str(exc)
-                failed_event.locked_until = None
-                if failed_event.attempt_count < max_attempts:
+                next_attempts = failed_event.attempt_count + 1
+                if next_attempts < max_attempts:
                     backoff = base_backoff_seconds * (
-                        2 ** (failed_event.attempt_count - 1)
+                        2 ** (next_attempts - 1)
                     )
-                    failed_event.next_retry_at = fail_now + timedelta(
-                        seconds=backoff
-                    )
+                    next_retry = fail_now + timedelta(seconds=backoff)
                 else:
-                    failed_event.next_retry_at = None
+                    next_retry = None
+
+                db.execute(
+                    update(PaymentWebhookEvent)
+                    .where(
+                        PaymentWebhookEvent.id == event_pk,
+                        PaymentWebhookEvent.status == "processing",
+                        PaymentWebhookEvent.lease_token == lease_token,
+                    )
+                    .values(
+                        attempt_count=next_attempts,
+                        status="failed",
+                        processing_error=str(exc),
+                        locked_until=None,
+                        lease_token=None,
+                        next_retry_at=next_retry,
+                    )
+                )
                 db.commit()
 
             counts["failed"] += 1
