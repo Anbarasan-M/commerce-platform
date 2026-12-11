@@ -125,6 +125,24 @@ def recover_expired_webhook_leases(
     return {"recovered": recovered, "exhausted": exhausted}
 
 
+def calculate_retry_delay_seconds(
+    attempt_number: int,
+    *,
+    base_backoff_seconds: int = 60,
+    max_backoff_seconds: int = 3600,
+) -> int:
+    """Compute bounded exponential backoff delay in seconds for a retry attempt."""
+    if attempt_number <= 0:
+        raise ValueError("attempt_number must be positive")
+    if base_backoff_seconds <= 0:
+        raise ValueError("base_backoff_seconds must be positive")
+    if max_backoff_seconds <= 0:
+        raise ValueError("max_backoff_seconds must be positive")
+
+    delay = base_backoff_seconds * (2 ** (attempt_number - 1))
+    return min(delay, max_backoff_seconds)
+
+
 def process_pending_webhook_events(
     db: Session,
     *,
@@ -132,12 +150,24 @@ def process_pending_webhook_events(
     max_attempts: int = 5,
     lock_ttl_seconds: int = 300,
     base_backoff_seconds: int = 60,
+    max_backoff_seconds: int = 3600,
     lease_renew_interval_seconds: float | None = None,
     session_factory: Callable[[], Session] | None = None,
     worker_id: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> dict:
     """Claim and process due pending/retryable Razorpay webhook events."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if max_attempts <= 0:
+        raise ValueError("max_attempts must be positive")
+    if lock_ttl_seconds <= 0:
+        raise ValueError("lock_ttl_seconds must be positive")
+    if base_backoff_seconds <= 0:
+        raise ValueError("base_backoff_seconds must be positive")
+    if max_backoff_seconds <= 0:
+        raise ValueError("max_backoff_seconds must be positive")
+
     if stop_event is not None and stop_event.is_set():
         return {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
 
@@ -318,12 +348,29 @@ def process_pending_webhook_events(
                 fail_now = datetime.now(timezone.utc)
                 next_attempts = failed_event.attempt_count + 1
                 if next_attempts < max_attempts:
-                    backoff = base_backoff_seconds * (
-                        2 ** (next_attempts - 1)
+                    backoff = calculate_retry_delay_seconds(
+                        next_attempts,
+                        base_backoff_seconds=base_backoff_seconds,
+                        max_backoff_seconds=max_backoff_seconds,
                     )
                     next_retry = fail_now + timedelta(seconds=backoff)
+                    logger.warning(
+                        "Webhook event %s (%s) failed on attempt %d/%d; scheduling retry in %ds",
+                        failed_event.event_id,
+                        event_pk,
+                        next_attempts,
+                        max_attempts,
+                        backoff,
+                    )
                 else:
                     next_retry = None
+                    logger.error(
+                        "Webhook event %s (%s) reached terminal failure after %d/%d attempts",
+                        failed_event.event_id,
+                        event_pk,
+                        next_attempts,
+                        max_attempts,
+                    )
 
                 db.execute(
                     update(PaymentWebhookEvent)
@@ -356,6 +403,7 @@ def run_webhook_worker_loop(
     max_attempts: int = 5,
     lock_ttl_seconds: int = 300,
     base_backoff_seconds: int = 60,
+    max_backoff_seconds: int = 3600,
     lease_renew_interval_seconds: float | None = 60.0,
     session_factory: Callable[[], Session] = SessionLocal,
     worker_id: str | None = None,
@@ -370,6 +418,7 @@ def run_webhook_worker_loop(
                 max_attempts=max_attempts,
                 lock_ttl_seconds=lock_ttl_seconds,
                 base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
                 lease_renew_interval_seconds=lease_renew_interval_seconds,
                 session_factory=session_factory,
                 worker_id=worker_id,

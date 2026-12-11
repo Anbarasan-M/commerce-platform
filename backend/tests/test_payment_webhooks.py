@@ -3,11 +3,13 @@ import hashlib
 import hmac
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.payment_webhook_worker import (
+    calculate_retry_delay_seconds,
     process_pending_webhook_events,
     recover_expired_webhook_leases,
     renew_webhook_lease,
@@ -1568,3 +1570,142 @@ def test_recover_expired_webhook_leases_requeues_or_exhausts_stuck_events(db_ses
 
     assert active_other.status == "processing"
     assert active_other.lease_token == "live-worker-1"
+
+
+def test_worker_exponential_backoff_max_attempts_and_terminal_failure(
+    db_session,
+    monkeypatch,
+):
+    assert (
+        calculate_retry_delay_seconds(
+            1, base_backoff_seconds=30, max_backoff_seconds=100
+        )
+        == 30
+    )
+    assert (
+        calculate_retry_delay_seconds(
+            2, base_backoff_seconds=30, max_backoff_seconds=100
+        )
+        == 60
+    )
+    assert (
+        calculate_retry_delay_seconds(
+            3, base_backoff_seconds=30, max_backoff_seconds=100
+        )
+        == 100
+    )
+
+    event = PaymentWebhookEvent(
+        event_id="evt_retry_hardening_1",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="pending",
+        attempt_count=0,
+    )
+    db_session.add(event)
+    db_session.commit()
+
+    def always_fail(db, event_id, payload):
+        raise RuntimeError("Simulated gateway outage")
+
+    monkeypatch.setattr(
+        "app.services.payment_webhook_worker.process_razorpay_webhook_event",
+        always_fail,
+    )
+
+    # Attempt 1 -> fails, schedules retry in 30s
+    before_1 = datetime.now(timezone.utc)
+    counts_1 = process_pending_webhook_events(
+        db_session,
+        max_attempts=3,
+        base_backoff_seconds=30,
+        max_backoff_seconds=100,
+    )
+    assert counts_1 == {"claimed": 1, "processed": 0, "ignored": 0, "failed": 1}
+
+    db_session.refresh(event)
+    assert event.status == "failed"
+    assert event.attempt_count == 1
+    assert event.locked_until is None
+    assert event.lease_token is None
+    assert event.next_retry_at is not None
+    delay_1 = (event.next_retry_at.replace(tzinfo=timezone.utc) - before_1).total_seconds()
+    assert 25 <= delay_1 <= 35
+
+    # Not due yet -> worker claims nothing
+    early_counts = process_pending_webhook_events(
+        db_session,
+        max_attempts=3,
+        base_backoff_seconds=30,
+        max_backoff_seconds=100,
+    )
+    assert early_counts["claimed"] == 0
+
+    # Make attempt 2 due -> fails, schedules retry in 60s
+    event.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.commit()
+
+    before_2 = datetime.now(timezone.utc)
+    counts_2 = process_pending_webhook_events(
+        db_session,
+        max_attempts=3,
+        base_backoff_seconds=30,
+        max_backoff_seconds=100,
+    )
+    assert counts_2 == {"claimed": 1, "processed": 0, "ignored": 0, "failed": 1}
+
+    db_session.refresh(event)
+    assert event.status == "failed"
+    assert event.attempt_count == 2
+    assert event.next_retry_at is not None
+    delay_2 = (event.next_retry_at.replace(tzinfo=timezone.utc) - before_2).total_seconds()
+    assert 55 <= delay_2 <= 65
+
+    # Make attempt 3 (final) due -> fails terminally, no further retry scheduled
+    event.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.commit()
+
+    counts_3 = process_pending_webhook_events(
+        db_session,
+        max_attempts=3,
+        base_backoff_seconds=30,
+        max_backoff_seconds=100,
+    )
+    assert counts_3 == {"claimed": 1, "processed": 0, "ignored": 0, "failed": 1}
+
+    db_session.refresh(event)
+    assert event.status == "failed"
+    assert event.attempt_count == 3
+    assert event.next_retry_at is None
+    assert event.locked_until is None
+    assert event.lease_token is None
+    assert "Simulated gateway outage" in (event.processing_error or "")
+
+    # Subsequent worker run must never reclaim terminally failed event
+    counts_4 = process_pending_webhook_events(
+        db_session,
+        max_attempts=3,
+        base_backoff_seconds=30,
+        max_backoff_seconds=100,
+    )
+    assert counts_4 == {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
+
+
+def test_worker_rejects_invalid_retry_and_batch_parameters(db_session):
+    with pytest.raises(ValueError, match="attempt_number"):
+        calculate_retry_delay_seconds(0)
+    with pytest.raises(ValueError, match="base_backoff_seconds"):
+        calculate_retry_delay_seconds(1, base_backoff_seconds=0)
+    with pytest.raises(ValueError, match="max_backoff_seconds"):
+        calculate_retry_delay_seconds(1, max_backoff_seconds=0)
+
+    with pytest.raises(ValueError, match="batch_size"):
+        process_pending_webhook_events(db_session, batch_size=0)
+    with pytest.raises(ValueError, match="max_attempts"):
+        process_pending_webhook_events(db_session, max_attempts=0)
+    with pytest.raises(ValueError, match="lock_ttl_seconds"):
+        process_pending_webhook_events(db_session, lock_ttl_seconds=0)
+    with pytest.raises(ValueError, match="base_backoff_seconds"):
+        process_pending_webhook_events(db_session, base_backoff_seconds=0)
+    with pytest.raises(ValueError, match="max_backoff_seconds"):
+        process_pending_webhook_events(db_session, max_backoff_seconds=0)
