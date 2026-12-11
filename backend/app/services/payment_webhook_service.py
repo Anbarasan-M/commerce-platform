@@ -16,6 +16,59 @@ from app.services.order_payment_service import (
     recalculate_order_payment_status,
 )
 
+
+def enqueue_razorpay_webhook(
+    db: Session,
+    event_id: str,
+    payload: dict,
+) -> dict:
+    event_type = payload.get("event")
+
+    if not event_type:
+        raise ValueError("Missing webhook event type")
+
+    dialect = db.get_bind().dialect.name
+    insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
+
+    statement = (
+        insert_fn(PaymentWebhookEvent)
+        .values(
+            id=uuid.uuid4(),
+            event_id=event_id,
+            event_type=event_type,
+            payload=payload,
+            status="pending",
+            attempt_count=0,
+            received_at=datetime.now(timezone.utc),
+        )
+        .on_conflict_do_nothing(
+            index_elements=["event_id"]
+        )
+        .returning(PaymentWebhookEvent.id)
+    )
+
+    try:
+        inserted_event_id = db.execute(statement).scalar_one_or_none()
+        db.commit()
+
+        if inserted_event_id is None:
+            return {
+                "message": "Duplicate webhook ignored",
+                "event_id": event_id,
+            }
+
+        return {
+            "message": "Webhook accepted for processing",
+            "event_id": event_id,
+            "event_type": event_type,
+            "status": "pending",
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+    
+    
 def process_razorpay_webhook(
     db: Session,
     event_id: str,

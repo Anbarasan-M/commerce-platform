@@ -6,7 +6,7 @@ from app.services.payment_gateway import (
     verify_razorpay_webhook_signature,
 )
 from app.services.payment_webhook_service import (
-    process_razorpay_webhook,
+    enqueue_razorpay_webhook,
 )
 
 
@@ -45,7 +45,7 @@ async def razorpay_webhook(
         )
 
     try:
-        return process_razorpay_webhook(
+        return enqueue_razorpay_webhook(
             db=db,
             event_id=x_razorpay_event_id,
             payload=payload,
