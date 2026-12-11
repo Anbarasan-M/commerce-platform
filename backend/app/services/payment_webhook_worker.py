@@ -76,6 +76,55 @@ def _start_lease_heartbeat(
     return stop_event, thread
 
 
+def recover_expired_webhook_leases(
+    db: Session,
+    *,
+    max_attempts: int = 5,
+) -> dict:
+    """Recover expired processing leases from crashed workers.
+
+    Events below max_attempts are returned to pending (clearing locked_until
+    and lease_token) so they become eligible for retry; events at or above
+    max_attempts are transitioned to terminal failed.
+    """
+    now = datetime.now(timezone.utc)
+    expired_events = (
+        db.execute(
+            select(PaymentWebhookEvent)
+            .where(
+                PaymentWebhookEvent.status == "processing",
+                PaymentWebhookEvent.locked_until.is_not(None),
+                PaymentWebhookEvent.locked_until <= now,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        .scalars()
+        .all()
+    )
+
+    recovered = 0
+    exhausted = 0
+    for event in expired_events:
+        event.locked_until = None
+        event.lease_token = None
+        if event.attempt_count >= max_attempts:
+            event.status = "failed"
+            event.next_retry_at = None
+            if not event.processing_error:
+                event.processing_error = (
+                    "Processing lease expired after maximum attempts"
+                )
+            exhausted += 1
+        else:
+            event.status = "pending"
+            recovered += 1
+
+    if expired_events:
+        db.commit()
+
+    return {"recovered": recovered, "exhausted": exhausted}
+
+
 def process_pending_webhook_events(
     db: Session,
     *,
@@ -95,33 +144,8 @@ def process_pending_webhook_events(
     now = datetime.now(timezone.utc)
     lease_token = worker_id or f"worker-{uuid.uuid4().hex}"
 
-    # Transition expired processing leases that already exhausted max_attempts
-    # to a terminal failed state so they do not stay stuck in processing.
-    exhausted_expired = (
-        db.execute(
-            select(PaymentWebhookEvent)
-            .where(
-                PaymentWebhookEvent.status == "processing",
-                PaymentWebhookEvent.attempt_count >= max_attempts,
-                PaymentWebhookEvent.locked_until.is_not(None),
-                PaymentWebhookEvent.locked_until <= now,
-            )
-            .with_for_update(skip_locked=True)
-        )
-        .scalars()
-        .all()
-    )
-    if exhausted_expired:
-        for expired_event in exhausted_expired:
-            expired_event.status = "failed"
-            expired_event.locked_until = None
-            expired_event.lease_token = None
-            expired_event.next_retry_at = None
-            if not expired_event.processing_error:
-                expired_event.processing_error = (
-                    "Processing lease expired after maximum attempts"
-                )
-        db.commit()
+    # Recover crashed-worker leases before claiming new events.
+    recover_expired_webhook_leases(db, max_attempts=max_attempts)
 
     due_condition = or_(
         PaymentWebhookEvent.status == "pending",

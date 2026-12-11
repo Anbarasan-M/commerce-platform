@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.payment_webhook_worker import (
     process_pending_webhook_events,
+    recover_expired_webhook_leases,
     renew_webhook_lease,
     run_webhook_worker_loop,
 )
@@ -1512,3 +1513,58 @@ def test_worker_loop_stops_claiming_on_stop_event():
     stop_event.set()
     t.join(timeout=1.0)
     assert not t.is_alive()
+
+
+def test_recover_expired_webhook_leases_requeues_or_exhausts_stuck_events(db_session):
+    now = datetime.now(timezone.utc)
+    crashed_recoverable = PaymentWebhookEvent(
+        event_id="evt_crash_rec_1",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="processing",
+        attempt_count=2,
+        locked_until=now - timedelta(minutes=2),
+        lease_token="dead-worker-1",
+        received_at=now - timedelta(minutes=10),
+    )
+    crashed_exhausted = PaymentWebhookEvent(
+        event_id="evt_crash_exh_1",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="processing",
+        attempt_count=5,
+        locked_until=now - timedelta(minutes=2),
+        lease_token="dead-worker-2",
+        received_at=now - timedelta(minutes=20),
+    )
+    active_other = PaymentWebhookEvent(
+        event_id="evt_crash_active_1",
+        event_type="order.paid",
+        payload={"event": "order.paid"},
+        status="processing",
+        attempt_count=0,
+        locked_until=now + timedelta(minutes=5),
+        lease_token="live-worker-1",
+        received_at=now - timedelta(minutes=1),
+    )
+    db_session.add_all([crashed_recoverable, crashed_exhausted, active_other])
+    db_session.commit()
+
+    res = recover_expired_webhook_leases(db_session, max_attempts=5)
+    assert res == {"recovered": 1, "exhausted": 1}
+
+    db_session.refresh(crashed_recoverable)
+    db_session.refresh(crashed_exhausted)
+    db_session.refresh(active_other)
+
+    assert crashed_recoverable.status == "pending"
+    assert crashed_recoverable.locked_until is None
+    assert crashed_recoverable.lease_token is None
+
+    assert crashed_exhausted.status == "failed"
+    assert crashed_exhausted.locked_until is None
+    assert crashed_exhausted.lease_token is None
+    assert crashed_exhausted.next_retry_at is None
+
+    assert active_other.status == "processing"
+    assert active_other.lease_token == "live-worker-1"
