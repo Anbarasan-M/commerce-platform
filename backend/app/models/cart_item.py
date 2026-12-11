@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    CheckConstraint,
     Uuid,
     Integer,
     Numeric,
@@ -22,6 +23,14 @@ class CartItem(Base):
     __tablename__ = "cart_items"
 
     __table_args__ = (
+        CheckConstraint(
+            "quantity > 0",
+            name="ck_cart_item_quantity_positive",
+        ),
+        CheckConstraint(
+            "unit_price >= 0",
+            name="ck_cart_item_unit_price_non_negative",
+        ),
         UniqueConstraint(
             "cart_id",
             "variant_id",

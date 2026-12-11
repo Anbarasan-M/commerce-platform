@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    CheckConstraint,
     Uuid,
     String,
     Integer,
@@ -21,6 +22,21 @@ from app.database.base import Base
 class OrderItem(Base):
 
     __tablename__ = "order_items"
+
+    __table_args__ = (
+        CheckConstraint(
+            "quantity > 0",
+            name="ck_order_item_quantity_positive",
+        ),
+        CheckConstraint(
+            "unit_price >= 0",
+            name="ck_order_item_unit_price_non_negative",
+        ),
+        CheckConstraint(
+            "line_total >= 0",
+            name="ck_order_item_line_total_non_negative",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

@@ -1,6 +1,7 @@
 import uuid
 
 from sqlalchemy import (
+    CheckConstraint,
     String,
     ForeignKey,
     Numeric,
@@ -22,6 +23,10 @@ class ProductVariant(Base):
     __tablename__ = "product_variants"
 
     __table_args__ = (
+        CheckConstraint(
+            "price >= 0",
+            name="ck_product_variant_price_non_negative",
+        ),
         UniqueConstraint(
             "product_id",
             "sku",

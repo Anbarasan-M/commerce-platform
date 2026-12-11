@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (
+    CheckConstraint,
     String,
     ForeignKey,
     Numeric,
@@ -112,6 +113,10 @@ class Payment(Base):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "amount > 0",
+            name="ck_payment_amount_positive",
+        ),
         UniqueConstraint(
             "provider",
             "provider_payment_id",

@@ -6,6 +6,7 @@ from decimal import Decimal
 from sqlalchemy.orm import relationship
 
 from sqlalchemy import (
+    CheckConstraint,
     Uuid,
     String,
     ForeignKey,
@@ -27,6 +28,22 @@ class Order(Base):
     __tablename__ = "orders"
 
     __table_args__ = (
+        CheckConstraint(
+            "subtotal >= 0",
+            name="ck_order_subtotal_non_negative",
+        ),
+        CheckConstraint(
+            "shipping_fee >= 0",
+            name="ck_order_shipping_fee_non_negative",
+        ),
+        CheckConstraint(
+            "discount_amount >= 0",
+            name="ck_order_discount_amount_non_negative",
+        ),
+        CheckConstraint(
+            "total_amount >= 0",
+            name="ck_order_total_amount_non_negative",
+        ),
         UniqueConstraint(
             "cart_id",
             name="uq_order_cart"
