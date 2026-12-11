@@ -1,8 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import threading
 import uuid
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.models.inventory import Inventory
 from app.models.order import Order
@@ -13,6 +15,7 @@ from app.services.reconciliation_runner import (
     get_stale_payment_candidates,
     get_stale_refund_candidates,
     run_reconciliation,
+    run_reconciliation_scheduler_loop,
 )
 
 
@@ -482,3 +485,54 @@ def test_run_reconciliation_invalid_batch_size_raises_value_error(db_session):
 
         with pytest.raises(ValueError, match="refund_batch_size must be greater than 0"):
             run_reconciliation(db_session, refund_batch_size=bad_size)
+
+
+def test_fastapi_app_does_not_start_reconciliation_scheduler(monkeypatch):
+    import app.main as main_module
+    import app.services.reconciliation_runner as runner_module
+
+    assert not hasattr(main_module, "_reconciliation_scheduler")
+    assert not hasattr(main_module, "lifespan")
+
+    called = 0
+
+    def spy_job():
+        nonlocal called
+        called += 1
+        return {}
+
+    monkeypatch.setattr(runner_module, "run_reconciliation_job", spy_job)
+
+    with TestClient(main_module.app) as test_client:
+        resp = test_client.get("/health")
+        assert resp.status_code == 200
+
+    assert called == 0
+
+
+def test_run_reconciliation_scheduler_loop_runs_isolates_errors_and_stops():
+    with pytest.raises(ValueError, match="interval_seconds"):
+        run_reconciliation_scheduler_loop(
+            stop_event=threading.Event(),
+            interval_seconds=0,
+        )
+
+    stop_event = threading.Event()
+    calls = 0
+
+    def flaky_job():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient error")
+        stop_event.set()
+        return {"payments": {}, "refunds": {}}
+
+    run_reconciliation_scheduler_loop(
+        stop_event=stop_event,
+        interval_seconds=0.01,
+        job_fn=flaky_job,
+        run_immediately=True,
+    )
+
+    assert calls == 2

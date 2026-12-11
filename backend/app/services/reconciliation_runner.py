@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import logging
+import signal
+import threading
 from typing import Callable
 
 from sqlalchemy import select
@@ -181,3 +183,47 @@ def run_reconciliation_job() -> dict:
         return run_reconciliation(db)
     finally:
         db.close()
+
+
+def run_reconciliation_scheduler_loop(
+    *,
+    stop_event: threading.Event,
+    interval_seconds: float = DEFAULT_RECONCILIATION_INTERVAL_SECONDS,
+    job_fn: Callable[[], dict] = run_reconciliation_job,
+    run_immediately: bool = False,
+) -> None:
+    """Run reconciliation periodically in a standalone process until stopped."""
+    if interval_seconds <= 0:
+        raise ValueError("interval_seconds must be positive")
+
+    if run_immediately and not stop_event.is_set():
+        try:
+            job_fn()
+        except Exception:
+            logger.exception("Scheduled reconciliation run failed")
+
+    while not stop_event.is_set():
+        if stop_event.wait(interval_seconds):
+            break
+        try:
+            job_fn()
+        except Exception:
+            logger.exception("Scheduled reconciliation run failed")
+
+
+def main() -> None:
+    """CLI entrypoint for running the standalone reconciliation scheduler."""
+    stop_event = threading.Event()
+
+    def _handle_signal(signum, frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    run_reconciliation_scheduler_loop(stop_event=stop_event)
+
+
+if __name__ == "__main__":
+    main()
