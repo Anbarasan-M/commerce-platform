@@ -332,3 +332,88 @@ def test_run_reconciliation_finishes_current_item_and_stops_on_shutdown(monkeypa
         "mismatch": 0,
         "failed": 0,
     }
+
+
+def test_two_scheduler_loops_coordinate_without_overlapping_execution(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    stop_1 = threading.Event()
+    stop_2 = threading.Event()
+
+    active_runs = 0
+    max_concurrent_runs = 0
+    completed_runs = 0
+    count_lock = threading.Lock()
+    results_2 = []
+
+    class DummySession:
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    def guarded_run_reconciliation(db, **kwargs):
+        nonlocal active_runs, max_concurrent_runs, completed_runs
+        with count_lock:
+            active_runs += 1
+            max_concurrent_runs = max(max_concurrent_runs, active_runs)
+        entered.set()
+        release.wait(timeout=2.0)
+        with count_lock:
+            active_runs -= 1
+            completed_runs += 1
+        stop_1.set()
+        return {"payments": {"checked": 1}, "refunds": {"checked": 0}}
+
+    monkeypatch.setattr(
+        "app.services.reconciliation_worker.run_reconciliation",
+        guarded_run_reconciliation,
+    )
+
+    def scheduler_2_job():
+        res = run_reconciliation_cycle(
+            session_factory=DummySession,
+            lock_id=999002,
+            stop_event=stop_2,
+        )
+        results_2.append(res)
+        if res.get("skipped") and res.get("reason") == "lock_not_acquired":
+            stop_2.set()
+        return res
+
+    thread_1 = threading.Thread(
+        target=run_reconciliation_worker_loop,
+        kwargs={
+            "stop_event": stop_1,
+            "interval_seconds": 0.01,
+            "run_immediately": True,
+            "job_fn": lambda: run_reconciliation_cycle(
+                session_factory=DummySession,
+                lock_id=999002,
+                stop_event=stop_1,
+            ),
+        },
+    )
+    thread_2 = threading.Thread(
+        target=run_reconciliation_worker_loop,
+        kwargs={
+            "stop_event": stop_2,
+            "interval_seconds": 0.01,
+            "run_immediately": True,
+            "job_fn": scheduler_2_job,
+        },
+    )
+
+    thread_1.start()
+    assert entered.wait(timeout=2.0)
+
+    thread_2.start()
+    thread_2.join(timeout=2.0)
+
+    release.set()
+    thread_1.join(timeout=2.0)
+
+    assert max_concurrent_runs == 1
+    assert completed_runs == 1
+    assert results_2 == [{"skipped": True, "reason": "lock_not_acquired"}]
