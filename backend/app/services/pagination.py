@@ -48,5 +48,8 @@ def paginate_select(
     ).scalar_one()
 
     skip = (page - 1) * page_size
+    if total == 0 or skip >= total:
+        return [], total
+
     items = db.execute(stmt.offset(skip).limit(page_size)).scalars().all()
     return items, total

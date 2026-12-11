@@ -8,40 +8,41 @@ from app.models.payment import Payment
 from app.models.refund import Refund
 
 
+def _compute_order_payment_totals(
+    db: Session,
+    order_id,
+) -> tuple[Decimal, Decimal]:
+    payments = db.execute(
+        select(Payment.id, Payment.status, Payment.amount).where(
+            Payment.order_id == order_id
+        )
+    ).all()
+
+    if not payments:
+        return Decimal("0.00"), Decimal("0.00")
+
+    total_paid = Decimal("0.00")
+    payment_ids = []
+    for payment_id, status, amount in payments:
+        payment_ids.append(payment_id)
+        if status in {"captured", "partially_refunded", "refunded"}:
+            total_paid += Decimal(str(amount))
+
+    processed_refunds = db.execute(
+        select(func.coalesce(func.sum(Refund.amount), 0)).where(
+            Refund.payment_id.in_(payment_ids),
+            Refund.status == "processed",
+        )
+    ).scalar_one()
+
+    return total_paid, Decimal(str(processed_refunds))
+
+
 def recalculate_order_payment_status(
     db: Session,
     order: Order,
 ) -> str:
-
-    payments = db.execute(
-        select(Payment).where(
-            Payment.order_id == order.id
-        )
-    ).scalars().all()
-
-    total_paid = Decimal("0.00")
-    total_refunded = Decimal("0.00")
-
-    for payment in payments:
-
-        if payment.status in {
-            "captured",
-            "partially_refunded",
-            "refunded",
-        }:
-            total_paid += Decimal(str(payment.amount))
-
-        processed_refunds = db.execute(
-            select(
-                func.coalesce(func.sum(Refund.amount), 0)
-            ).where(
-                Refund.payment_id == payment.id,
-                Refund.status == "processed",
-            )
-        ).scalar_one()
-
-        total_refunded += Decimal(str(processed_refunds))
-
+    total_paid, total_refunded = _compute_order_payment_totals(db, order.id)
     net_paid = total_paid - total_refunded
     order_total = Decimal(str(order.total_amount))
 
@@ -65,37 +66,9 @@ def recalculate_order_payment_status(
     return payment_status
 
 
-
 def get_order_net_paid(
     db: Session,
     order: Order,
 ) -> Decimal:
-    payments = db.execute(
-        select(Payment).where(
-            Payment.order_id == order.id
-        )
-    ).scalars().all()
-
-    total_paid = Decimal("0.00")
-    total_refunded = Decimal("0.00")
-
-    for payment in payments:
-        if payment.status in {
-            "captured",
-            "partially_refunded",
-            "refunded",
-        }:
-            total_paid += Decimal(str(payment.amount))
-
-        refunded = db.execute(
-            select(
-                func.coalesce(func.sum(Refund.amount), 0)
-            ).where(
-                Refund.payment_id == payment.id,
-                Refund.status == "processed",
-            )
-        ).scalar_one()
-
-        total_refunded += Decimal(str(refunded))
-
+    total_paid, total_refunded = _compute_order_payment_totals(db, order.id)
     return total_paid - total_refunded

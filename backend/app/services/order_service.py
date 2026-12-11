@@ -260,44 +260,38 @@ def checkout_cart(
         raise
 
 
+def _serialize_order_details(order: Order, items: list[OrderItem]) -> dict:
+    return {
+        "id": order.id,
+        "order_number": order.order_number,
+        "business_id": order.business_id,
+        "store_id": order.store_id,
+        "customer_id": order.customer_id,
+        "customer_name": order.customer_name,
+        "customer_email": order.customer_email,
+        "customer_phone": order.customer_phone,
+        "shipping_address": order.shipping_address,
+        "subtotal": order.subtotal,
+        "shipping_fee": order.shipping_fee,
+        "discount_amount": order.discount_amount,
+        "total_amount": order.total_amount,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "items": items,
+        "created_at": order.created_at,
+    }
+
+
 def get_order_details(
     db: Session,
     order: Order
 ):
-
     items = (
         db.query(OrderItem)
         .filter(OrderItem.order_id == order.id)
         .all()
     )
-
-    return {
-        "id": order.id,
-        "order_number": order.order_number,
-
-        "business_id": order.business_id,
-        "store_id": order.store_id,
-
-        "customer_id": order.customer_id,
-
-        "customer_name": order.customer_name,
-        "customer_email": order.customer_email,
-        "customer_phone": order.customer_phone,
-
-        "shipping_address": order.shipping_address,
-
-        "subtotal": order.subtotal,
-        "shipping_fee": order.shipping_fee,
-        "discount_amount": order.discount_amount,
-        "total_amount": order.total_amount,
-
-        "status": order.status,
-        "payment_status": order.payment_status,
-
-        "items": items,
-
-        "created_at": order.created_at
-    }
+    return _serialize_order_details(order, items)
 
 
 def get_order_by_id(
@@ -368,6 +362,15 @@ def get_business_orders(
     total_pages = ceil(total / page_size) if total else 0
     skip = (page - 1) * page_size
 
+    if total == 0 or skip >= total:
+        return {
+            "items": [],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }
+
     order_expr = (
         sort_column.asc() if sort_order == "asc" else sort_column.desc()
     )
@@ -380,8 +383,21 @@ def get_business_orders(
         .all()
     )
 
+    order_ids = [order.id for order in orders]
+    all_items = (
+        db.query(OrderItem)
+        .filter(OrderItem.order_id.in_(order_ids))
+        .all()
+    )
+    items_by_order: dict[UUID, list[OrderItem]] = {}
+    for item in all_items:
+        items_by_order.setdefault(item.order_id, []).append(item)
+
     return {
-        "items": [get_order_details(db, order) for order in orders],
+        "items": [
+            _serialize_order_details(order, items_by_order.get(order.id, []))
+            for order in orders
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,
