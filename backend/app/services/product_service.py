@@ -168,8 +168,14 @@ def get_business_products(
 
     # Search by product name
     if search:
+        escaped = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
         query = query.filter(
-            Product.name.ilike(f"%{search.strip()}%")
+            Product.name.ilike(f"%{escaped}%", escape="\\")
         )
 
     # Calculate total matching products

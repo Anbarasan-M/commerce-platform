@@ -46,13 +46,19 @@ def get_customers(
     )
 
     if search:
-        search_term = f"%{search.strip()}%"
+        escaped = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        search_term = f"%{escaped}%"
 
         query = query.filter(
-            (Customer.first_name.ilike(search_term))
-            | (Customer.last_name.ilike(search_term))
-            | (Customer.email.ilike(search_term))
-            | (Customer.phone.ilike(search_term))
+            (Customer.first_name.ilike(search_term, escape="\\"))
+            | (Customer.last_name.ilike(search_term, escape="\\"))
+            | (Customer.email.ilike(search_term, escape="\\"))
+            | (Customer.phone.ilike(search_term, escape="\\"))
         )
 
     return (
