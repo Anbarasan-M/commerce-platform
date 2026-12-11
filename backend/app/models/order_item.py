@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     CheckConstraint,
+    Index,
     Uuid,
     String,
     Integer,
@@ -35,6 +36,10 @@ class OrderItem(Base):
         CheckConstraint(
             "line_total >= 0",
             name="ck_order_item_line_total_non_negative",
+        ),
+        Index(
+            "ix_order_items_order_id",
+            "order_id",
         ),
     )
 

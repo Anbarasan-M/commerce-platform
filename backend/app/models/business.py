@@ -25,7 +25,6 @@ class Business(Base):
         String(150),
         unique=True,
         nullable=False,
-        index=True
     )
 
     description: Mapped[str | None] = mapped_column(

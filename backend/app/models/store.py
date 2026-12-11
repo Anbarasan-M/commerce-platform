@@ -23,7 +23,6 @@ class Store(Base):
         ForeignKey("businesses.id", ondelete="CASCADE"),
         unique=True,
         nullable=False,
-        index=True
     )
 
     name: Mapped[str] = mapped_column(
@@ -35,7 +34,6 @@ class Store(Base):
         String(150),
         unique=True,
         nullable=False,
-        index=True
     )
 
     description: Mapped[str | None] = mapped_column(

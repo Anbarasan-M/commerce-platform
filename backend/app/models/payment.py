@@ -125,4 +125,12 @@ class Payment(Base):
         Index("ix_payments_order_id", "order_id"),
         Index("ix_payments_business_id", "business_id"),
         Index("ix_payments_store_id", "store_id"),
+        Index("ix_payments_business_status", "business_id", "status"),
+        Index("ix_payments_provider_order_id", "provider", "provider_order_id"),
+        Index(
+            "ix_payments_reconciliation_candidates",
+            "provider",
+            "status",
+            "updated_at",
+        ),
     )

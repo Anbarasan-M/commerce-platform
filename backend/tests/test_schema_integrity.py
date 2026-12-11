@@ -169,3 +169,33 @@ def test_schema_check_constraints_reject_invalid_amounts_and_quantities(
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+def test_expected_performance_indexes_present_and_redundant_indexes_removed():
+    from app.database.base import Base
+
+    tables = Base.metadata.tables
+
+    assert {idx.name for idx in tables["order_items"].indexes} >= {
+        "ix_order_items_order_id",
+    }
+    assert {idx.name for idx in tables["orders"].indexes} >= {
+        "ix_orders_business_created_at",
+        "ix_orders_business_status_created_at",
+    }
+    assert {idx.name for idx in tables["payments"].indexes} >= {
+        "ix_payments_business_status",
+        "ix_payments_provider_order_id",
+        "ix_payments_reconciliation_candidates",
+    }
+    assert {idx.name for idx in tables["refunds"].indexes} >= {
+        "ix_refunds_reconciliation_candidates",
+    }
+    assert {idx.name for idx in tables["shipments"].indexes} >= {
+        "ix_shipments_business_status",
+    }
+
+    assert tables["businesses"].c.slug.index is not True
+    assert tables["users"].c.email.index is not True
+    assert tables["stores"].c.business_id.index is not True
+    assert tables["stores"].c.slug.index is not True

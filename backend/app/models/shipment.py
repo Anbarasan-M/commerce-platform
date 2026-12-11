@@ -29,6 +29,7 @@ class Shipment(Base):
         ),
         Index("ix_shipments_order_id", "order_id"),
         Index("ix_shipments_business_id", "business_id"),
+        Index("ix_shipments_business_status", "business_id", "status"),
         Index("ix_shipments_tracking_number", "tracking_number"),
     )
 

@@ -144,4 +144,10 @@ class Refund(Base):
             "ix_refunds_status",
             "status",
         ),
+        Index(
+            "ix_refunds_reconciliation_candidates",
+            "provider",
+            "status",
+            "updated_at",
+        ),
     )

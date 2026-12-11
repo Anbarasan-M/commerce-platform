@@ -54,6 +54,17 @@ class Order(Base):
             "store_id"
         ),
         Index(
+            "ix_orders_business_created_at",
+            "business_id",
+            "created_at",
+        ),
+        Index(
+            "ix_orders_business_status_created_at",
+            "business_id",
+            "status",
+            "created_at",
+        ),
+        Index(
             "ix_orders_customer",
             "customer_id"
         ),
