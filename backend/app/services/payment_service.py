@@ -173,8 +173,84 @@ def verify_payment(
     razorpay_order_id: str,
     razorpay_signature: str,
 ):
+    # 1. Read payment identifiers without acquiring row locks.
+    payment_hint = db.execute(
+        select(
+            Payment.id,
+            Payment.order_id,
+            Payment.provider,
+            Payment.provider_order_id,
+            Payment.provider_payment_id,
+            Payment.status,
+            Payment.amount,
+            Payment.currency,
+        ).where(
+            Payment.id == payment_id,
+            Payment.business_id == business_id,
+        )
+    ).one_or_none()
+
+    if not payment_hint:
+        raise ValueError("Payment not found")
+
+    if payment_hint.provider != "razorpay":
+        raise ValueError("Unsupported payment provider")
+
+    if payment_hint.provider_order_id != razorpay_order_id:
+        raise ValueError("Razorpay order ID mismatch")
+
+    if payment_hint.status == "captured":
+        if payment_hint.provider_payment_id == razorpay_payment_id:
+            return db.get(Payment, payment_hint.id)
+        raise ValueError("Another payment has already been captured")
+
+    if payment_hint.status not in {"initiated", "authorized"}:
+        raise ValueError(
+            f"Cannot verify payment with status {payment_hint.status}"
+        )
+
+    order_id = payment_hint.order_id
+    expected_amount = int(payment_hint.amount * 100)
+    expected_currency = payment_hint.currency
+    expected_order_id = payment_hint.provider_order_id
+
+    # End read transaction before external gateway verification & fetch.
+    db.rollback()
+
+    # 2. Verify signature and fetch payment outside DB locks.
+    verify_razorpay_signature(
+        razorpay_order_id=razorpay_order_id,
+        razorpay_payment_id=razorpay_payment_id,
+        razorpay_signature=razorpay_signature,
+    )
+
+    gateway_payment = fetch_razorpay_payment(razorpay_payment_id)
+
+    if gateway_payment["order_id"] != expected_order_id:
+        raise ValueError("Gateway payment order mismatch")
+
+    if gateway_payment["amount"] != expected_amount:
+        raise ValueError("Payment amount mismatch")
+
+    if gateway_payment["currency"] != expected_currency:
+        raise ValueError("Payment currency mismatch")
+
+    gateway_status = gateway_payment["status"]
+
     try:
-        # 1. Lock the internal payment record.
+        # 3. Acquire locks in standard order: Order -> Payment.
+        order = db.execute(
+            select(Order)
+            .where(
+                Order.id == order_id,
+                Order.business_id == business_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if not order:
+            raise ValueError("Associated order not found")
+
         payment = db.execute(
             select(Payment)
             .where(
@@ -187,61 +263,21 @@ def verify_payment(
         if not payment:
             raise ValueError("Payment not found")
 
-        if payment.provider != "razorpay":
-            raise ValueError("Unsupported payment provider")
-
-        # 2. Ensure the gateway order belongs to this payment.
-        if payment.provider_order_id != razorpay_order_id:
-            raise ValueError("Razorpay order ID mismatch")
-
-        # 3. Handle repeated verification requests.
         if payment.status == "captured":
             if payment.provider_payment_id == razorpay_payment_id:
                 db.commit()
                 return payment
-
-            raise ValueError(
-                "Another payment has already been captured"
-            )
+            raise ValueError("Another payment has already been captured")
 
         if payment.status not in {"initiated", "authorized"}:
             raise ValueError(
                 f"Cannot verify payment with status {payment.status}"
             )
 
-        # 4. Verify signature.
-        verify_razorpay_signature(
-            razorpay_order_id=razorpay_order_id,
-            razorpay_payment_id=razorpay_payment_id,
-            razorpay_signature=razorpay_signature,
-        )
-
-        # 5. Fetch payment directly from Razorpay.
-        gateway_payment = fetch_razorpay_payment(
-            razorpay_payment_id
-        )
-
-        # 6. Verify gateway payment details.
-        if gateway_payment["order_id"] != payment.provider_order_id:
-            raise ValueError("Gateway payment order mismatch")
-
-        expected_amount = int(payment.amount * 100)
-
-        if gateway_payment["amount"] != expected_amount:
-            raise ValueError("Payment amount mismatch")
-
-        if gateway_payment["currency"] != payment.currency:
-            raise ValueError("Payment currency mismatch")
-
-        # 7. Check actual gateway payment status.
-        gateway_status = gateway_payment["status"]
-
         if gateway_status == "authorized":
             payment.status = "authorized"
-
             db.commit()
             db.refresh(payment)
-
             return payment
 
         if gateway_status != "captured":
@@ -250,24 +286,9 @@ def verify_payment(
                 gateway_payment.get("error_description")
                 or f"Gateway payment status: {gateway_status}"
             )
-
             db.commit()
             db.refresh(payment)
-
             return payment
-
-        # 8. Lock the associated order.
-        order = db.execute(
-            select(Order)
-            .where(
-                Order.id == payment.order_id,
-                Order.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not order:
-            raise ValueError("Associated order not found")
 
         if order.payment_status == "paid":
             raise ValueError(
@@ -279,20 +300,16 @@ def verify_payment(
                 "Order is no longer eligible for payment confirmation"
             )
 
-        # 9. Update internal payment.
         payment.provider_payment_id = razorpay_payment_id
         payment.payment_method = gateway_payment.get("method")
         payment.status = "captured"
         payment.failure_reason = None
-
-        # Store only necessary gateway information.
         payment.gateway_response = {
             "status": gateway_status,
             "method": gateway_payment.get("method"),
             "captured": gateway_payment.get("captured"),
         }
 
-        # 10. Update order.
         order.payment_status = "paid"
 
         db.commit()

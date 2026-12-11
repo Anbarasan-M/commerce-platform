@@ -92,6 +92,7 @@ def checkout_cart(
         cart_items = (
             db.query(CartItem)
             .filter(CartItem.cart_id == locked_cart.id)
+            .order_by(CartItem.variant_id.asc())
             .all()
         )
 
