@@ -1435,6 +1435,56 @@ def test_worker_lease_ownership_prevents_expired_worker_from_overwriting_new_own
     assert evt.locked_until is None
 
 
+def test_worker_lease_ownership_prevents_expired_worker_failure_from_overwriting_active_owner(
+    db_session,
+    monkeypatch,
+):
+    from sqlalchemy import update as sa_update
+    from app.services import payment_webhook_worker
+
+    now = datetime.now(timezone.utc)
+    worker_b_expiry = now + timedelta(seconds=300)
+    evt = PaymentWebhookEvent(
+        event_id="evt_lease_ownership_fail_1",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="pending",
+        attempt_count=0,
+        received_at=now,
+    )
+    db_session.add(evt)
+    db_session.commit()
+
+    def _slow_worker_a_fails_after_worker_b_takes_over(db, event_id, payload):
+        db.execute(
+            sa_update(PaymentWebhookEvent)
+            .where(PaymentWebhookEvent.id == evt.id)
+            .values(
+                status="processing",
+                lease_token="worker-b",
+                locked_until=worker_b_expiry,
+            )
+        )
+        db.commit()
+        raise RuntimeError("Worker A timed out after losing lease")
+
+    monkeypatch.setattr(
+        payment_webhook_worker,
+        "process_razorpay_webhook_event",
+        _slow_worker_a_fails_after_worker_b_takes_over,
+    )
+
+    process_pending_webhook_events(db_session, worker_id="worker-a")
+
+    db_session.refresh(evt)
+    assert evt.status == "processing"
+    assert evt.lease_token == "worker-b"
+    assert evt.attempt_count == 0
+    assert evt.processing_error is None
+    assert evt.next_retry_at is None
+    assert evt.locked_until.replace(tzinfo=None) == worker_b_expiry.replace(tzinfo=None)
+
+
 def test_worker_graceful_shutdown_finishes_in_progress_and_releases_unstarted(
     db_session,
     monkeypatch,
