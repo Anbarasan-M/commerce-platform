@@ -530,6 +530,24 @@ def test_webhook_refund_created_via_receipt_and_processed_updates_payment(
     assert refund.status == "processed"
     assert payment.status == "partially_refunded"
 
+    # Same refund.processed event with a different event ID.
+    duplicate_processed_resp = client.post(
+        "/webhooks/razorpay",
+        content=processed_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": _sign_webhook(processed_body),
+            "x-razorpay-event-id": "evt_ref_proc_1_duplicate",
+        },
+    )
+    assert duplicate_processed_resp.status_code == 200
+    duplicate_counts = process_pending_webhook_events(db_session)
+    assert duplicate_counts["processed"] == 1
+    db_session.refresh(refund)
+    db_session.refresh(payment)
+    assert refund.status == "processed"
+    assert payment.status == "partially_refunded"
+
     # Conflicting terminal event (refund.failed after processed) is ignored safely
     conflict_body = json.dumps(
         {
@@ -648,3 +666,185 @@ def test_worker_retries_due_failed_event_and_respects_backoff(
     assert due_event.status == "failed"
     assert due_event.next_retry_at is not None
     assert future_event.attempt_count == 1
+
+
+def test_webhook_refund_processed_transient_failure_retries_and_succeeds(
+    client: TestClient,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from decimal import Decimal
+    from app.models.inventory import Inventory
+    from app.models.order import Order
+    from app.models.payment import Payment
+    from app.models.refund import Refund
+    from app.services import payment_webhook_service
+
+    monkeypatch.setattr(settings, "RAZORPAY_WEBHOOK_SECRET", "test_webhook_secret")
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="WH-RETRY-1", price=Decimal("599.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    session_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts"
+    ).json()["session_id"]
+    client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/items",
+        json={"variant_id": str(variant.id), "quantity": 1},
+        headers={"X-Cart-Session": session_id},
+    )
+    order_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+        json={
+            "customer_name": "Anbarasan",
+            "customer_email": "anbu@gmail.com",
+            "customer_phone": "+919876543210",
+            "shipping_address": {
+                "address_line_1": "123 Anna Salai",
+                "city": "Chennai",
+                "state": "Tamil Nadu",
+                "postal_code": "600032",
+                "country_code": "IN",
+            },
+        },
+        headers={"X-Cart-Session": session_id},
+    ).json()["id"]
+
+    order = db_session.query(Order).filter(Order.id == __import__("uuid").UUID(order_id)).first()
+    order.payment_status = "paid"
+    payment = Payment(
+        order_id=order.id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number="PAY-WH-RETRY-1",
+        provider="razorpay",
+        provider_order_id="order_wh_retry_1",
+        provider_payment_id="pay_wh_retry_1",
+        amount=Decimal("599.00"),
+        currency="INR",
+        status="captured",
+    )
+    db_session.add(payment)
+    db_session.flush()
+
+    refund = Refund(
+        payment_id=payment.id,
+        order_id=order.id,
+        refund_number="REF-WH-RETRY-1",
+        provider="razorpay",
+        provider_refund_id="rfnd_wh_retry_1",
+        amount=Decimal("399.00"),
+        currency="INR",
+        status="processing",
+    )
+    db_session.add(refund)
+    db_session.commit()
+
+    # 1. refund.processed webhook arrives and is enqueued
+    body = json.dumps(
+        {
+            "event": "refund.processed",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_wh_retry_1",
+                        "payment_id": "pay_wh_retry_1",
+                        "amount": 39900,
+                        "currency": "INR",
+                        "status": "processed",
+                        "speed_processed": "normal",
+                    }
+                }
+            },
+        }
+    ).encode("utf-8")
+    resp = client.post(
+        "/webhooks/razorpay",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": _sign_webhook(body),
+            "x-razorpay-event-id": "evt_ref_retry_1",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "pending"
+
+    # 2. First attempt fails transiently mid-transaction (after refund/payment updates)
+    real_recalc = payment_webhook_service.recalculate_order_payment_status
+    calls = {"count": 0}
+
+    def _flaky_recalc(db, ord_obj):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("Temporary DB connection blip")
+        return real_recalc(db, ord_obj)
+
+    monkeypatch.setattr(
+        payment_webhook_service,
+        "recalculate_order_payment_status",
+        _flaky_recalc,
+    )
+
+    first_counts = process_pending_webhook_events(
+        db_session, max_attempts=3, base_backoff_seconds=60
+    )
+    assert first_counts == {"claimed": 1, "processed": 0, "ignored": 0, "failed": 1}
+
+    # 3. Business transaction rolled back cleanly; event is failed with retry scheduled
+    db_session.refresh(refund)
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert refund.status == "processing"
+    assert payment.status == "captured"
+    assert order.payment_status == "paid"
+
+    evt = (
+        db_session.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.event_id == "evt_ref_retry_1")
+        .one()
+    )
+    assert evt.status == "failed"
+    assert evt.attempt_count == 1
+    assert evt.next_retry_at is not None
+    assert "Temporary DB connection blip" in evt.processing_error
+
+    # Not yet due -> skipped
+    assert process_pending_webhook_events(db_session)["claimed"] == 0
+
+    # 4-5. Retry becomes eligible and succeeds
+    evt.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.commit()
+
+    retry_counts = process_pending_webhook_events(db_session, max_attempts=3)
+    assert retry_counts == {"claimed": 1, "processed": 1, "ignored": 0, "failed": 0}
+
+    # 6. Verify final states
+    db_session.refresh(evt)
+    db_session.refresh(refund)
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert evt.status == "processed"
+    assert evt.processed_at is not None
+    assert evt.processing_error is None
+    assert evt.next_retry_at is None
+    assert refund.status == "processed"
+    assert payment.status == "partially_refunded"
+    assert order.payment_status == "partially_refunded"
+
+    # 7. Re-running worker does not reprocess or duplicate
+    assert process_pending_webhook_events(db_session)["claimed"] == 0
