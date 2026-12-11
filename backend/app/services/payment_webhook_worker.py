@@ -21,8 +21,41 @@ def process_pending_webhook_events(
     """Claim and process due pending/retryable Razorpay webhook events."""
     now = datetime.now(timezone.utc)
 
+    # Transition expired processing leases that already exhausted max_attempts
+    # to a terminal failed state so they do not stay stuck in processing.
+    exhausted_expired = (
+        db.execute(
+            select(PaymentWebhookEvent)
+            .where(
+                PaymentWebhookEvent.status == "processing",
+                PaymentWebhookEvent.attempt_count >= max_attempts,
+                PaymentWebhookEvent.locked_until.is_not(None),
+                PaymentWebhookEvent.locked_until <= now,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        .scalars()
+        .all()
+    )
+    if exhausted_expired:
+        for expired_event in exhausted_expired:
+            expired_event.status = "failed"
+            expired_event.locked_until = None
+            expired_event.next_retry_at = None
+            if not expired_event.processing_error:
+                expired_event.processing_error = (
+                    "Processing lease expired after maximum attempts"
+                )
+        db.commit()
+
     due_condition = or_(
         PaymentWebhookEvent.status == "pending",
+        and_(
+            PaymentWebhookEvent.status == "processing",
+            PaymentWebhookEvent.attempt_count < max_attempts,
+            PaymentWebhookEvent.locked_until.is_not(None),
+            PaymentWebhookEvent.locked_until <= now,
+        ),
         and_(
             PaymentWebhookEvent.status == "failed",
             PaymentWebhookEvent.attempt_count < max_attempts,

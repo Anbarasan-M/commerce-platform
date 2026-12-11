@@ -848,3 +848,322 @@ def test_webhook_refund_processed_transient_failure_retries_and_succeeds(
 
     # 7. Re-running worker does not reprocess or duplicate
     assert process_pending_webhook_events(db_session)["claimed"] == 0
+
+
+def test_worker_recovers_webhook_with_expired_processing_lease(
+    client: TestClient,
+    db_session,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from decimal import Decimal
+    import uuid
+    from app.models.inventory import Inventory
+    from app.models.order import Order
+    from app.models.payment import Payment
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="WH-LEASE-1", price=Decimal("599.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    session_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts"
+    ).json()["session_id"]
+    client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/items",
+        json={"variant_id": str(variant.id), "quantity": 1},
+        headers={"X-Cart-Session": session_id},
+    )
+    order_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+        json={
+            "customer_name": "Anbarasan",
+            "customer_email": "anbu@gmail.com",
+            "customer_phone": "+919876543210",
+            "shipping_address": {
+                "address_line_1": "123 Anna Salai",
+                "city": "Chennai",
+                "state": "Tamil Nadu",
+                "postal_code": "600032",
+                "country_code": "IN",
+            },
+        },
+        headers={"X-Cart-Session": session_id},
+    ).json()["id"]
+
+    order = db_session.get(Order, uuid.UUID(order_id))
+    payment = Payment(
+        order_id=order.id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number="PAY-WH-LEASE-1",
+        provider="razorpay",
+        provider_order_id="order_wh_lease_1",
+        amount=Decimal("599.00"),
+        currency="INR",
+        status="initiated",
+    )
+    db_session.add(payment)
+    db_session.flush()
+
+    now = datetime.now(timezone.utc)
+    expired_event = PaymentWebhookEvent(
+        event_id="evt_lease_expired_1",
+        event_type="payment.captured",
+        payload={
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_wh_lease_1",
+                        "order_id": "order_wh_lease_1",
+                        "amount": 59900,
+                        "currency": "INR",
+                        "status": "captured",
+                        "method": "upi",
+                    }
+                }
+            },
+        },
+        status="processing",
+        attempt_count=0,
+        locked_until=now - timedelta(minutes=1),
+        received_at=now - timedelta(minutes=6),
+    )
+    active_lease_event = PaymentWebhookEvent(
+        event_id="evt_lease_active_1",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="processing",
+        attempt_count=0,
+        locked_until=now + timedelta(minutes=5),
+        received_at=now - timedelta(minutes=1),
+    )
+    db_session.add_all([expired_event, active_lease_event])
+    db_session.commit()
+
+    counts = process_pending_webhook_events(db_session)
+    assert counts == {"claimed": 1, "processed": 1, "ignored": 0, "failed": 0}
+
+    db_session.refresh(expired_event)
+    db_session.refresh(active_lease_event)
+    db_session.refresh(payment)
+    db_session.refresh(order)
+
+    assert expired_event.status == "processed"
+    assert expired_event.locked_until is None
+    assert expired_event.attempt_count == 0
+    assert expired_event.processed_at is not None
+    assert active_lease_event.status == "processing"
+    assert payment.status == "captured"
+    assert order.payment_status == "paid"
+
+    # Re-running worker does not reprocess
+    assert process_pending_webhook_events(db_session)["claimed"] == 0
+
+
+def test_worker_marks_expired_processing_lease_exhausted(
+    db_session,
+):
+    now = datetime.now(timezone.utc)
+    exhausted_lease_event = PaymentWebhookEvent(
+        event_id="evt_lease_exhausted_1",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="processing",
+        attempt_count=5,
+        locked_until=now - timedelta(minutes=1),
+        received_at=now - timedelta(minutes=10),
+    )
+    db_session.add(exhausted_lease_event)
+    db_session.commit()
+
+    counts = process_pending_webhook_events(db_session, max_attempts=5)
+    assert counts == {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
+
+    db_session.refresh(exhausted_lease_event)
+    assert exhausted_lease_event.status == "failed"
+    assert exhausted_lease_event.locked_until is None
+    assert exhausted_lease_event.next_retry_at is None
+    assert exhausted_lease_event.attempt_count == 5
+    assert (
+        exhausted_lease_event.processing_error
+        == "Processing lease expired after maximum attempts"
+    )
+
+    # Cannot be retried again on subsequent runs
+    assert process_pending_webhook_events(db_session, max_attempts=5)["claimed"] == 0
+
+
+def test_worker_skips_active_lease_and_processes_other_events(
+    client: TestClient,
+    db_session,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from decimal import Decimal
+    import uuid
+    from app.models.inventory import Inventory
+    from app.models.order import Order
+    from app.models.payment import Payment
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="WH-ACT-1", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=20, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    def _create_order_and_payment(order_ref: str):
+        session_id = client.post(
+            f"/businesses/{business.id}/stores/{store.id}/carts"
+        ).json()["session_id"]
+        client.post(
+            f"/businesses/{business.id}/stores/{store.id}/carts/items",
+            json={"variant_id": str(variant.id), "quantity": 1},
+            headers={"X-Cart-Session": session_id},
+        )
+        oid = client.post(
+            f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+            json={
+                "customer_name": "Anbarasan",
+                "customer_email": "anbu@gmail.com",
+                "customer_phone": "+919876543210",
+                "shipping_address": {
+                    "address_line_1": "123 Anna Salai",
+                    "city": "Chennai",
+                    "state": "Tamil Nadu",
+                    "postal_code": "600032",
+                    "country_code": "IN",
+                },
+            },
+            headers={"X-Cart-Session": session_id},
+        ).json()["id"]
+        ord_row = db_session.get(Order, uuid.UUID(oid))
+        pay_row = Payment(
+            order_id=ord_row.id,
+            business_id=business.id,
+            store_id=store.id,
+            payment_number=f"PAY-{uuid.uuid4().hex[:8].upper()}",
+            provider="razorpay",
+            provider_order_id=order_ref,
+            amount=Decimal("500.00"),
+            currency="INR",
+            status="initiated",
+        )
+        db_session.add(pay_row)
+        db_session.commit()
+        return ord_row, pay_row
+
+    order_1, payment_1 = _create_order_and_payment("order_act_1")
+    order_2, payment_2 = _create_order_and_payment("order_act_2")
+
+    now = datetime.now(timezone.utc)
+    # Worker A holds an active lease on evt_1
+    evt_1 = PaymentWebhookEvent(
+        event_id="evt_active_lease_1",
+        event_type="payment.captured",
+        payload={
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_act_1",
+                        "order_id": "order_act_1",
+                        "amount": 50000,
+                        "currency": "INR",
+                        "status": "captured",
+                        "method": "upi",
+                    }
+                }
+            },
+        },
+        status="processing",
+        attempt_count=0,
+        locked_until=now + timedelta(minutes=5),
+        received_at=now - timedelta(seconds=30),
+    )
+    evt_2 = PaymentWebhookEvent(
+        event_id="evt_pending_other_2",
+        event_type="payment.captured",
+        payload={
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_act_2",
+                        "order_id": "order_act_2",
+                        "amount": 50000,
+                        "currency": "INR",
+                        "status": "captured",
+                        "method": "upi",
+                    }
+                }
+            },
+        },
+        status="pending",
+        attempt_count=0,
+        received_at=now - timedelta(seconds=10),
+    )
+    db_session.add_all([evt_1, evt_2])
+    db_session.commit()
+
+    # Worker B skips evt_1 and processes evt_2
+    counts = process_pending_webhook_events(db_session)
+    assert counts == {"claimed": 1, "processed": 1, "ignored": 0, "failed": 0}
+
+    db_session.refresh(evt_1)
+    db_session.refresh(evt_2)
+    db_session.refresh(payment_1)
+    db_session.refresh(payment_2)
+    db_session.refresh(order_1)
+    db_session.refresh(order_2)
+
+    assert evt_1.status == "processing"
+    assert payment_1.status == "initiated"
+    assert order_1.payment_status == "unpaid"
+
+    assert evt_2.status == "processed"
+    assert evt_2.locked_until is None
+    assert payment_2.status == "captured"
+    assert order_2.payment_status == "paid"
+
+
+def test_worker_does_not_reclaim_completed_event(db_session):
+    now = datetime.now(timezone.utc)
+    completed_event = PaymentWebhookEvent(
+        event_id="evt_already_processed_1",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="processed",
+        attempt_count=0,
+        received_at=now - timedelta(minutes=5),
+        processed_at=now - timedelta(minutes=4),
+    )
+    db_session.add(completed_event)
+    db_session.commit()
+
+    counts = process_pending_webhook_events(db_session)
+    assert counts == {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
+
+    db_session.refresh(completed_event)
+    assert completed_event.status == "processed"
