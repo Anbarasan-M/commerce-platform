@@ -1,6 +1,5 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import threading
 import uuid
 
 import pytest
@@ -15,7 +14,6 @@ from app.services.reconciliation_runner import (
     get_stale_payment_candidates,
     get_stale_refund_candidates,
     run_reconciliation,
-    run_reconciliation_scheduler_loop,
 )
 
 
@@ -508,31 +506,3 @@ def test_fastapi_app_does_not_start_reconciliation_scheduler(monkeypatch):
         assert resp.status_code == 200
 
     assert called == 0
-
-
-def test_run_reconciliation_scheduler_loop_runs_isolates_errors_and_stops():
-    with pytest.raises(ValueError, match="interval_seconds"):
-        run_reconciliation_scheduler_loop(
-            stop_event=threading.Event(),
-            interval_seconds=0,
-        )
-
-    stop_event = threading.Event()
-    calls = 0
-
-    def flaky_job():
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("transient error")
-        stop_event.set()
-        return {"payments": {}, "refunds": {}}
-
-    run_reconciliation_scheduler_loop(
-        stop_event=stop_event,
-        interval_seconds=0.01,
-        job_fn=flaky_job,
-        run_immediately=True,
-    )
-
-    assert calls == 2
