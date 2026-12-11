@@ -243,3 +243,92 @@ def test_reconciliation_cycle_prevents_concurrent_duplicate_execution(monkeypatc
         "payments": {"checked": 1},
         "refunds": {"checked": 0},
     }
+
+
+def test_reconciliation_cycle_skips_immediately_when_stop_event_already_set():
+    opened = False
+
+    def fail_if_called():
+        nonlocal opened
+        opened = True
+        raise AssertionError("Session should not be opened when shutdown is requested")
+
+    stop_event = threading.Event()
+    stop_event.set()
+
+    result = run_reconciliation_cycle(
+        session_factory=fail_if_called,
+        stop_event=stop_event,
+    )
+
+    assert opened is False
+    assert result == {"skipped": True, "reason": "shutdown_requested"}
+
+
+def test_run_reconciliation_finishes_current_item_and_stops_on_shutdown(monkeypatch):
+    from datetime import datetime, timezone
+    import uuid
+
+    from app.services.reconciliation_runner import run_reconciliation
+
+    stop_event = threading.Event()
+    id_1 = uuid.uuid4()
+    id_2 = uuid.uuid4()
+    reconciled_ids = []
+    committed = 0
+
+    class DummyDB:
+        def commit(self):
+            nonlocal committed
+            committed += 1
+
+        def rollback(self):
+            pass
+
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.get_stale_payment_candidates",
+        lambda db, **kwargs: [(id_1, "pending"), (id_2, "pending")],
+    )
+
+    refund_queried = False
+
+    def fail_if_refund_queried(db, **kwargs):
+        nonlocal refund_queried
+        refund_queried = True
+        return []
+
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.get_stale_refund_candidates",
+        fail_if_refund_queried,
+    )
+
+    def fake_reconcile_payment(db, entity_id):
+        reconciled_ids.append(entity_id)
+        # Simulate shutdown signal arriving while first item is in progress.
+        stop_event.set()
+        return {"result": "reconciled"}
+
+    monkeypatch.setattr(
+        "app.services.reconciliation_runner.reconcile_payment",
+        fake_reconcile_payment,
+    )
+
+    summary = run_reconciliation(DummyDB(), stop_event=stop_event)
+
+    assert reconciled_ids == [id_1]
+    assert committed == 1
+    assert refund_queried is False
+    assert summary["payments"] == {
+        "checked": 1,
+        "reconciled": 1,
+        "unchanged": 0,
+        "mismatch": 0,
+        "failed": 0,
+    }
+    assert summary["refunds"] == {
+        "checked": 0,
+        "reconciled": 0,
+        "unchanged": 0,
+        "mismatch": 0,
+        "failed": 0,
+    }

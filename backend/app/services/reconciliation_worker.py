@@ -82,8 +82,12 @@ def run_reconciliation_cycle(
     payment_batch_size: int = DEFAULT_PAYMENT_BATCH_SIZE,
     refund_batch_size: int = DEFAULT_REFUND_BATCH_SIZE,
     lock_id: int = RECONCILIATION_ADVISORY_LOCK_ID,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Execute one reconciliation cycle in an isolated database session."""
+    if stop_event is not None and stop_event.is_set():
+        return {"skipped": True, "reason": "shutdown_requested"}
+
     db = session_factory()
     acquired = False
     try:
@@ -101,6 +105,7 @@ def run_reconciliation_cycle(
             refund_stale_minutes=refund_stale_minutes,
             payment_batch_size=payment_batch_size,
             refund_batch_size=refund_batch_size,
+            stop_event=stop_event,
         )
     except Exception:
         if hasattr(db, "rollback"):
@@ -130,7 +135,12 @@ def run_reconciliation_worker_loop(
     if interval_seconds <= 0:
         raise ValueError("interval_seconds must be positive")
 
-    execute = job_fn or (lambda: run_reconciliation_cycle(session_factory=session_factory))
+    execute = job_fn or (
+        lambda: run_reconciliation_cycle(
+            session_factory=session_factory,
+            stop_event=stop_event,
+        )
+    )
 
     if run_immediately and not stop_event.is_set():
         try:

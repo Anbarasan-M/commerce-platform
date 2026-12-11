@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import logging
+import threading
 from typing import Callable
 
 from sqlalchemy import select
@@ -70,23 +71,38 @@ def get_stale_refund_candidates(
     ).all()
 
 
-def _run_entity_batch(
-    db: Session,
-    *,
-    entity_type: str,
-    candidates: list[tuple],
-    reconcile_fn: Callable,
-) -> dict:
-    """Reconcile each candidate in its own transaction with failure isolation."""
-    summary = {
-        "checked": len(candidates),
+def _empty_batch_summary() -> dict:
+    return {
+        "checked": 0,
         "reconciled": 0,
         "unchanged": 0,
         "mismatch": 0,
         "failed": 0,
     }
 
+
+def _run_entity_batch(
+    db: Session,
+    *,
+    entity_type: str,
+    candidates: list[tuple],
+    reconcile_fn: Callable,
+    stop_event: threading.Event | None = None,
+) -> dict:
+    """Reconcile each candidate in its own transaction with failure isolation."""
+    summary = _empty_batch_summary()
+
     for entity_id, previous_status in candidates:
+        if stop_event is not None and stop_event.is_set():
+            logger.info(
+                "Graceful shutdown: stopping %s reconciliation batch after %d/%d items",
+                entity_type,
+                summary["checked"],
+                len(candidates),
+            )
+            break
+
+        summary["checked"] += 1
         try:
             outcome = reconcile_fn(db, entity_id)
             db.commit()
@@ -142,8 +158,15 @@ def run_reconciliation(
     refund_stale_minutes: int = DEFAULT_REFUND_STALE_MINUTES,
     payment_batch_size: int = DEFAULT_PAYMENT_BATCH_SIZE,
     refund_batch_size: int = DEFAULT_REFUND_BATCH_SIZE,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Select stale payment and refund candidates and reconcile them in batches."""
+    if stop_event is not None and stop_event.is_set():
+        return {
+            "payments": _empty_batch_summary(),
+            "refunds": _empty_batch_summary(),
+        }
+
     payment_candidates = get_stale_payment_candidates(
         db,
         stale_minutes=payment_stale_minutes,
@@ -154,7 +177,14 @@ def run_reconciliation(
         entity_type="payment",
         candidates=payment_candidates,
         reconcile_fn=reconcile_payment,
+        stop_event=stop_event,
     )
+
+    if stop_event is not None and stop_event.is_set():
+        return {
+            "payments": payment_summary,
+            "refunds": _empty_batch_summary(),
+        }
 
     refund_candidates = get_stale_refund_candidates(
         db,
@@ -166,6 +196,7 @@ def run_reconciliation(
         entity_type="refund",
         candidates=refund_candidates,
         reconcile_fn=reconcile_refund,
+        stop_event=stop_event,
     )
 
     return {
