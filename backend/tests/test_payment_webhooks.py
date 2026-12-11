@@ -7,7 +7,10 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.models.payment_webhook_event import PaymentWebhookEvent
-from app.services.payment_webhook_worker import process_pending_webhook_events
+from app.services.payment_webhook_worker import (
+    process_pending_webhook_events,
+    renew_webhook_lease,
+)
 
 
 def test_invalid_webhook_signature(client: TestClient):
@@ -1167,3 +1170,168 @@ def test_worker_does_not_reclaim_completed_event(db_session):
 
     db_session.refresh(completed_event)
     assert completed_event.status == "processed"
+
+
+def test_renew_webhook_lease_extends_only_processing_events(db_session):
+    now = datetime.now(timezone.utc)
+    initial_expiry = now + timedelta(seconds=10)
+
+    processing_evt = PaymentWebhookEvent(
+        event_id="evt_renew_proc",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="processing",
+        attempt_count=0,
+        locked_until=initial_expiry,
+        received_at=now,
+    )
+    pending_evt = PaymentWebhookEvent(
+        event_id="evt_renew_pend",
+        event_type="payment.captured",
+        payload={"event": "payment.captured"},
+        status="pending",
+        attempt_count=0,
+        locked_until=None,
+        received_at=now,
+    )
+    db_session.add_all([processing_evt, pending_evt])
+    db_session.commit()
+
+    extended = renew_webhook_lease(db_session, processing_evt.id, lock_ttl_seconds=300)
+    assert extended is not None
+    db_session.refresh(processing_evt)
+    assert processing_evt.locked_until.replace(tzinfo=None) > initial_expiry.replace(tzinfo=None)
+
+    assert renew_webhook_lease(db_session, pending_evt.id, lock_ttl_seconds=300) is None
+    db_session.refresh(pending_evt)
+    assert pending_evt.locked_until is None
+
+
+def test_worker_renews_lease_during_long_running_processing(
+    client: TestClient,
+    db_session,
+    monkeypatch,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    from decimal import Decimal
+    import time
+    import uuid
+    from app.models.inventory import Inventory
+    from app.models.order import Order
+    from app.models.payment import Payment
+    from app.services import payment_webhook_worker
+    from tests.conftest import TestingSessionLocal
+
+    owner = create_user()
+    business, _ = create_business_with_membership(user=owner, role="owner")
+    store = create_store(business=business)
+    product = create_product(business=business, store=store, status="active")
+    variant = create_variant(
+        product=product, sku="WH-HB-1", price=Decimal("500.00"), status="active"
+    )
+    db_session.add(
+        Inventory(variant_id=variant.id, quantity_on_hand=10, reserved_quantity=0)
+    )
+    db_session.commit()
+
+    session_id = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts"
+    ).json()["session_id"]
+    client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/items",
+        json={"variant_id": str(variant.id), "quantity": 1},
+        headers={"X-Cart-Session": session_id},
+    )
+    oid = client.post(
+        f"/businesses/{business.id}/stores/{store.id}/carts/checkout",
+        json={
+            "customer_name": "Anbarasan",
+            "customer_email": "anbu@gmail.com",
+            "customer_phone": "+919876543210",
+            "shipping_address": {
+                "address_line_1": "123 Anna Salai",
+                "city": "Chennai",
+                "state": "Tamil Nadu",
+                "postal_code": "600032",
+                "country_code": "IN",
+            },
+        },
+        headers={"X-Cart-Session": session_id},
+    ).json()["id"]
+    order = db_session.get(Order, uuid.UUID(oid))
+    payment = Payment(
+        order_id=order.id,
+        business_id=business.id,
+        store_id=store.id,
+        payment_number="PAY-WH-HB-1",
+        provider="razorpay",
+        provider_order_id="order_wh_hb_1",
+        amount=Decimal("500.00"),
+        currency="INR",
+        status="initiated",
+    )
+    db_session.add(payment)
+    db_session.flush()
+
+    evt = PaymentWebhookEvent(
+        event_id="evt_hb_long_1",
+        event_type="payment.captured",
+        payload={
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_wh_hb_1",
+                        "order_id": "order_wh_hb_1",
+                        "amount": 50000,
+                        "currency": "INR",
+                        "status": "captured",
+                        "method": "upi",
+                    }
+                }
+            },
+        },
+        status="pending",
+        attempt_count=0,
+        received_at=datetime.now(timezone.utc),
+    )
+    db_session.add(evt)
+    db_session.commit()
+
+    renew_calls = {"count": 0}
+    real_renew = payment_webhook_worker.renew_webhook_lease
+
+    def _tracked_renew(db, event_pk, *, lock_ttl_seconds=300):
+        renew_calls["count"] += 1
+        return real_renew(db, event_pk, lock_ttl_seconds=lock_ttl_seconds)
+
+    real_process = payment_webhook_worker.process_razorpay_webhook_event
+
+    def _slow_process(db, event_id, payload):
+        time.sleep(0.08)
+        return real_process(db=db, event_id=event_id, payload=payload)
+
+    monkeypatch.setattr(payment_webhook_worker, "renew_webhook_lease", _tracked_renew)
+    monkeypatch.setattr(
+        payment_webhook_worker, "process_razorpay_webhook_event", _slow_process
+    )
+
+    counts = process_pending_webhook_events(
+        db_session,
+        lock_ttl_seconds=60,
+        lease_renew_interval_seconds=0.02,
+        session_factory=TestingSessionLocal,
+    )
+    assert counts == {"claimed": 1, "processed": 1, "ignored": 0, "failed": 0}
+    # At least 1 pre-event renewal + >=1 heartbeat renewal during the 80ms sleep
+    assert renew_calls["count"] >= 2
+
+    db_session.refresh(evt)
+    db_session.refresh(payment)
+    assert evt.status == "processed"
+    assert evt.locked_until is None
+    assert payment.status == "captured"
