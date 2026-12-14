@@ -1,9 +1,12 @@
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 import json
 import logging
 import logging.config
-from typing import Any
+import re
+from typing import Any, Iterator
+import uuid
 
 from app.core.config import settings
 
@@ -65,6 +68,17 @@ _STANDARD_RECORD_ATTRS = frozenset(
 )
 
 
+_VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def resolve_request_id(raw_request_id: str | None) -> str:
+    """Return a validated incoming request ID or generate a fresh UUID hex."""
+    candidate = (raw_request_id or "").strip()
+    if candidate and _VALID_REQUEST_ID_RE.match(candidate):
+        return candidate
+    return uuid.uuid4().hex
+
+
 def get_request_id() -> str | None:
     return request_id_ctx.get()
 
@@ -75,6 +89,16 @@ def set_request_id(request_id: str | None) -> Token[str | None]:
 
 def reset_request_id(token: Token[str | None]) -> None:
     request_id_ctx.reset(token)
+
+
+@contextmanager
+def correlation_scope(correlation_id: str) -> Iterator[str]:
+    """Bind a correlation/request ID for the duration of a block or background job."""
+    token = set_request_id(correlation_id)
+    try:
+        yield correlation_id
+    finally:
+        reset_request_id(token)
 
 
 def _redact_value(value: Any) -> Any:

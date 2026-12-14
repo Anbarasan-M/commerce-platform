@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
+from app.core.logging import correlation_scope
 from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.payment_webhook_service import process_razorpay_webhook_event
@@ -289,11 +290,12 @@ def process_pending_webhook_events(
                 )
 
         try:
-            result = process_razorpay_webhook_event(
-                db=db,
-                event_id=event.event_id,
-                payload=event.payload,
-            )
+            with correlation_scope(f"wh-{event.event_id}"):
+                result = process_razorpay_webhook_event(
+                    db=db,
+                    event_id=event.event_id,
+                    payload=event.payload,
+                )
             if hb_stop is not None:
                 hb_stop.set()
             if hb_thread is not None:

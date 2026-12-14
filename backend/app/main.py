@@ -1,6 +1,5 @@
 import logging
 import time
-import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,6 +8,7 @@ from app.core.config import settings
 from app.core.logging import (
     configure_logging,
     reset_request_id,
+    resolve_request_id,
     set_request_id,
 )
 from app.api.auth import router as auth_router
@@ -55,7 +55,7 @@ app.add_middleware(
 
 @app.middleware("http")
 async def request_logging_middleware(request: Request, call_next):
-    request_id = (request.headers.get("X-Request-ID") or "").strip() or uuid.uuid4().hex
+    request_id = resolve_request_id(request.headers.get("X-Request-ID"))
     token = set_request_id(request_id)
     start = time.perf_counter()
     try:

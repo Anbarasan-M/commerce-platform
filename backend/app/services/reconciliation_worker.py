@@ -4,11 +4,12 @@ import signal
 import threading
 import time
 from typing import Callable, Sequence
+import uuid
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, correlation_scope
 from app.database.database import SessionLocal
 from app.services.reconciliation_runner import (
     DEFAULT_PAYMENT_BATCH_SIZE,
@@ -92,37 +93,39 @@ def run_reconciliation_cycle(
 
     db = session_factory()
     acquired = False
-    try:
-        acquired = try_acquire_reconciliation_lock(db, lock_id=lock_id)
-        if not acquired:
-            logger.info(
-                "Skipping reconciliation cycle; advisory lock %s is held by another worker",
-                lock_id,
-            )
-            return {"skipped": True, "reason": "lock_not_acquired"}
-
-        return run_reconciliation(
-            db,
-            payment_stale_minutes=payment_stale_minutes,
-            refund_stale_minutes=refund_stale_minutes,
-            payment_batch_size=payment_batch_size,
-            refund_batch_size=refund_batch_size,
-            stop_event=stop_event,
-        )
-    except Exception:
-        if hasattr(db, "rollback"):
-            db.rollback()
-        raise
-    finally:
-        if acquired:
-            try:
-                release_reconciliation_lock(db, lock_id=lock_id)
-            except Exception:
-                logger.exception(
-                    "Failed to release reconciliation advisory lock %s",
+    cycle_id = f"recon-{uuid.uuid4().hex[:12]}"
+    with correlation_scope(cycle_id):
+        try:
+            acquired = try_acquire_reconciliation_lock(db, lock_id=lock_id)
+            if not acquired:
+                logger.info(
+                    "Skipping reconciliation cycle; advisory lock %s is held by another worker",
                     lock_id,
                 )
-        db.close()
+                return {"skipped": True, "reason": "lock_not_acquired"}
+
+            return run_reconciliation(
+                db,
+                payment_stale_minutes=payment_stale_minutes,
+                refund_stale_minutes=refund_stale_minutes,
+                payment_batch_size=payment_batch_size,
+                refund_batch_size=refund_batch_size,
+                stop_event=stop_event,
+            )
+        except Exception:
+            if hasattr(db, "rollback"):
+                db.rollback()
+            raise
+        finally:
+            if acquired:
+                try:
+                    release_reconciliation_lock(db, lock_id=lock_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to release reconciliation advisory lock %s",
+                        lock_id,
+                    )
+            db.close()
 
 
 def run_reconciliation_worker_loop(
