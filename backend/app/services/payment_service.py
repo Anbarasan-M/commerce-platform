@@ -16,6 +16,7 @@ from app.services.payment_gateway import (
 )
 
 from app.core.config import settings
+from app.core.metrics import payments_captured_total
 from app.services.pagination import (
     apply_sorting,
     build_paginated_response,
@@ -330,6 +331,7 @@ def verify_payment(
 
         db.commit()
         db.refresh(payment)
+        payments_captured_total.inc()
 
         logger.info(
             "Payment captured via verification",

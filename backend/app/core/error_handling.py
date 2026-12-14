@@ -10,6 +10,7 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as SA
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.logging import get_request_id, resolve_request_id
+from app.core.metrics import db_checkout_timeouts_total
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         request_id = _active_request_id(request)
         is_connectivity = isinstance(exc, (OperationalError, SATimeoutError))
+        if is_connectivity:
+            db_checkout_timeouts_total.inc()
         status_code = 503 if is_connectivity else 500
         error_code = "DATABASE_UNAVAILABLE" if is_connectivity else "DATABASE_ERROR"
         message = (

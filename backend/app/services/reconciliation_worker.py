@@ -10,6 +10,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.logging import configure_logging, correlation_scope
+from app.core.metrics import (
+    reconciliation_cycle_duration_seconds,
+    worker_execution_failures_total,
+)
 from app.database.database import SessionLocal
 from app.services.health_service import record_worker_heartbeat
 from app.services.job_monitoring_service import finish_job_run, start_job_run
@@ -115,6 +119,7 @@ def run_reconciliation_cycle(
                 correlation_id=cycle_id,
             )
 
+            cycle_start = time.perf_counter()
             result = run_reconciliation(
                 db,
                 payment_stale_minutes=payment_stale_minutes,
@@ -122,6 +127,9 @@ def run_reconciliation_cycle(
                 payment_batch_size=payment_batch_size,
                 refund_batch_size=refund_batch_size,
                 stop_event=stop_event,
+            )
+            reconciliation_cycle_duration_seconds.observe(
+                time.perf_counter() - cycle_start
             )
             record_worker_heartbeat("reconciliation_worker", healthy=True)
             finish_job_run(
@@ -133,6 +141,7 @@ def run_reconciliation_cycle(
             )
             return result
         except Exception as exc:
+            worker_execution_failures_total.inc(job_name="reconciliation_worker")
             record_worker_heartbeat("reconciliation_worker", healthy=False)
             if hasattr(db, "rollback"):
                 db.rollback()

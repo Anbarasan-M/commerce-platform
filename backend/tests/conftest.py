@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 - register all SQLAlchemy models on Base.metadata
 from app.core.jwt import create_access_token
+from app.core.metrics import reset_metrics
 from app.core.rate_limit import reset_rate_limiters
 from app.core.security import hash_password
 from app.services.health_service import reset_worker_heartbeats
@@ -59,6 +60,7 @@ TestingSessionLocal = sessionmaker(
 def db_session() -> Generator[Session, None, None]:
     reset_rate_limiters()
     reset_worker_heartbeats()
+    reset_metrics()
     Base.metadata.create_all(bind=engine)
     session = TestingSessionLocal()
     try:
@@ -66,6 +68,7 @@ def db_session() -> Generator[Session, None, None]:
     finally:
         reset_rate_limiters()
         reset_worker_heartbeats()
+        reset_metrics()
         session.close()
         with engine.begin() as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")

@@ -1,8 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
+from app.core.metrics import render_prometheus_metrics
+from app.database.database import engine
 from app.database.dependencies import get_db
 from app.models.business import Business
 from app.models.business_membership import BusinessMembership
@@ -80,3 +83,24 @@ def recent_job_failures(
 ):
     """Return recent sanitized worker, webhook, and reconciliation failures."""
     return get_recent_job_failures(db, limit=limit)
+
+
+metrics_router = APIRouter(tags=["Metrics"])
+
+
+@metrics_router.get("/metrics")
+def prometheus_metrics(
+    _: User = Depends(require_operational_access),
+    db: Session = Depends(get_db),
+):
+    """Expose Prometheus-compatible application, DB pool, and worker metrics."""
+    if not settings.METRICS_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Metrics endpoint is disabled",
+        )
+    payload = render_prometheus_metrics(db, engine=db.get_bind() or engine)
+    return Response(
+        content=payload,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )

@@ -8,6 +8,10 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.logging import correlation_scope
+from app.core.metrics import (
+    webhook_batch_duration_seconds,
+    worker_execution_failures_total,
+)
 from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.health_service import record_worker_heartbeat
@@ -433,6 +437,9 @@ def process_pending_webhook_events(
         if counts["failed"] > 0 and counts["processed"] == 0 and counts["ignored"] == 0
         else "succeeded"
     )
+    webhook_batch_duration_seconds.observe(duration_ms / 1000.0)
+    if run_status == "failed":
+        worker_execution_failures_total.inc(job_name="webhook_worker")
     finish_job_run(
         db,
         run_id,

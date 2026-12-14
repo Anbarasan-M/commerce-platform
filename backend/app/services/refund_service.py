@@ -9,6 +9,7 @@ from app.models.payment import Payment
 from app.models.refund import Refund
 from app.schemas.refund import RefundCreate
 
+from app.core.metrics import refunds_processed_total
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.returns import Return, ReturnItem
@@ -356,7 +357,10 @@ def submit_refund_to_razorpay(
         # Never overwrite a terminal state established by a webhook.
         if refund.status not in {"processed", "failed"}:
 
+            prev_refund_status = refund.status
             refund.status = gateway_status
+            if prev_refund_status != "processed" and gateway_status == "processed":
+                refunds_processed_total.inc()
 
             refund.speed_requested = gateway_response.get(
                 "speed_requested",
@@ -521,7 +525,10 @@ def sync_refund_status(
                     "Refund has already reached a different terminal status"
                 )
 
+        prev_refund_status = refund.status
         refund.status = gateway_status
+        if prev_refund_status != "processed" and gateway_status == "processed":
+            refunds_processed_total.inc()
 
         refund.speed_requested = gateway_response.get(
             "speed_requested",

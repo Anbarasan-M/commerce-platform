@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 
+from app.core.metrics import checkout_failures_total, orders_created_total
 from app.models.cart import Cart
 from app.models.cart_item import CartItem
 
@@ -248,6 +249,7 @@ def checkout_cart(
         db.commit()
 
         db.refresh(order)
+        orders_created_total.inc()
 
         logger.info(
             "Order created via checkout",
@@ -265,9 +267,8 @@ def checkout_cart(
         )
 
     except Exception:
-
+        checkout_failures_total.inc()
         db.rollback()
-
         raise
 
 

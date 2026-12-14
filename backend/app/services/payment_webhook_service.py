@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.metrics import payments_captured_total, refunds_processed_total
 from app.models.payment import Payment
 from app.models.order import Order
 from app.models.payment_webhook_event import PaymentWebhookEvent
@@ -220,6 +221,7 @@ def process_razorpay_webhook_event(
         payment.provider_payment_id = gateway_payment_id
         payment.payment_method = payment_entity.get("method")
         payment.failure_reason = None
+        payments_captured_total.inc()
 
         # Recalculate after updating the payment.
         db.flush()
@@ -447,6 +449,7 @@ def process_refund_webhook(
             )
 
         refund.status = "processed"
+        refunds_processed_total.inc()
 
     elif event_type == "refund.failed":
         if gateway_status != "failed":

@@ -12,6 +12,11 @@ from app.core.logging import (
     resolve_request_id,
     set_request_id,
 )
+from app.core.metrics import (
+    http_errors_total,
+    http_request_duration_seconds,
+    http_requests_total,
+)
 from app.api.auth import router as auth_router
 from app.api.businesses import router as businesses_router
 from app.api.stores import router as stores_router
@@ -28,7 +33,7 @@ from app.api.refunds import router as refunds_router
 from app.api.shipments import router as shipments_router
 from app.api.returns import router as returns_router
 from app.api.health import router as health_router
-from app.api.monitoring import router as monitoring_router
+from app.api.monitoring import metrics_router, router as monitoring_router
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -65,7 +70,20 @@ async def request_logging_middleware(request: Request, call_next):
     try:
         response = await call_next(request)
     except Exception:
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        elapsed_seconds = time.perf_counter() - start
+        duration_ms = round(elapsed_seconds * 1000, 2)
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", None) or "unmatched"
+        if settings.METRICS_ENABLED:
+            http_requests_total.inc(
+                method=request.method, path=route_path, status_code="500"
+            )
+            http_request_duration_seconds.observe(
+                elapsed_seconds, method=request.method, path=route_path
+            )
+            http_errors_total.inc(
+                method=request.method, path=route_path, status_class="5xx"
+            )
         logger.exception(
             "HTTP request failed: %s %s",
             request.method,
@@ -78,7 +96,25 @@ async def request_logging_middleware(request: Request, call_next):
         )
         raise
     else:
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        elapsed_seconds = time.perf_counter() - start
+        duration_ms = round(elapsed_seconds * 1000, 2)
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", None) or "unmatched"
+        if settings.METRICS_ENABLED:
+            http_requests_total.inc(
+                method=request.method,
+                path=route_path,
+                status_code=str(response.status_code),
+            )
+            http_request_duration_seconds.observe(
+                elapsed_seconds, method=request.method, path=route_path
+            )
+            if response.status_code >= 400:
+                http_errors_total.inc(
+                    method=request.method,
+                    path=route_path,
+                    status_class=f"{response.status_code // 100}xx",
+                )
         logger.info(
             "HTTP %s %s -> %s (%.2fms)",
             request.method,
@@ -114,6 +150,7 @@ app.include_router(refunds_router)
 app.include_router(returns_router)
 app.include_router(health_router)
 app.include_router(monitoring_router)
+app.include_router(metrics_router)
 
 @app.get("/")
 def root():

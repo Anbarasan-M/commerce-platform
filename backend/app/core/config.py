@@ -43,4 +43,6 @@ class Settings(BaseSettings):
     JOB_RUN_RETENTION_DAYS: int = 30
     JOB_RUN_LEASE_TTL_SECONDS: int = 600
 
+    METRICS_ENABLED: bool = True
+
 settings = Settings()
