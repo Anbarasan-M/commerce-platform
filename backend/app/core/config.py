@@ -40,4 +40,7 @@ class Settings(BaseSettings):
     HEALTH_WORKER_HEARTBEAT_TTL_SECONDS: int = 120
     HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS: int = 900
 
+    JOB_RUN_RETENTION_DAYS: int = 30
+    JOB_RUN_LEASE_TTL_SECONDS: int = 600
+
 settings = Settings()

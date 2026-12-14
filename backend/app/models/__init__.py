@@ -27,3 +27,4 @@ from app.models.returns import (
     ReturnTrackingEvent,
 )
 from app.models.reconciliation_log import ReconciliationLog
+from app.models.worker_job_run import WorkerJobRun

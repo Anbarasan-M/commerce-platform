@@ -11,6 +11,7 @@ from app.core.logging import correlation_scope
 from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.health_service import record_worker_heartbeat
+from app.services.job_monitoring_service import finish_job_run, start_job_run
 from app.services.payment_webhook_service import process_razorpay_webhook_event
 
 logger = logging.getLogger(__name__)
@@ -227,6 +228,14 @@ def process_pending_webhook_events(
 
     db.commit()
 
+    run_id, run_started_at = start_job_run(
+        db,
+        job_name="webhook_worker",
+        worker_id=lease_token,
+        correlation_id=f"wh-batch-{uuid.uuid4().hex[:12]}",
+        lease_ttl_seconds=lock_ttl_seconds,
+    )
+
     counts = {"claimed": len(claimed_ids), "processed": 0, "ignored": 0, "failed": 0}
     batch_start = datetime.now(timezone.utc)
     logger.info(
@@ -418,6 +427,23 @@ def process_pending_webhook_events(
         "webhook_worker",
         healthy=True,
         details={"duration_ms": duration_ms, **counts},
+    )
+    run_status = (
+        "failed"
+        if counts["failed"] > 0 and counts["processed"] == 0 and counts["ignored"] == 0
+        else "succeeded"
+    )
+    finish_job_run(
+        db,
+        run_id,
+        status=run_status,
+        started_at=run_started_at,
+        summary=counts,
+        error_message=(
+            f"{counts['failed']} webhook event(s) failed in batch"
+            if counts["failed"] > 0
+            else None
+        ),
     )
     return counts
 

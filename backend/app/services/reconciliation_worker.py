@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import configure_logging, correlation_scope
 from app.database.database import SessionLocal
 from app.services.health_service import record_worker_heartbeat
+from app.services.job_monitoring_service import finish_job_run, start_job_run
 from app.services.reconciliation_runner import (
     DEFAULT_PAYMENT_BATCH_SIZE,
     DEFAULT_PAYMENT_STALE_MINUTES,
@@ -95,6 +96,8 @@ def run_reconciliation_cycle(
     db = session_factory()
     acquired = False
     cycle_id = f"recon-{uuid.uuid4().hex[:12]}"
+    run_id = None
+    run_started_at = None
     with correlation_scope(cycle_id):
         try:
             acquired = try_acquire_reconciliation_lock(db, lock_id=lock_id)
@@ -105,6 +108,13 @@ def run_reconciliation_cycle(
                 )
                 return {"skipped": True, "reason": "lock_not_acquired"}
 
+            run_id, run_started_at = start_job_run(
+                db,
+                job_name="reconciliation_worker",
+                worker_id=cycle_id,
+                correlation_id=cycle_id,
+            )
+
             result = run_reconciliation(
                 db,
                 payment_stale_minutes=payment_stale_minutes,
@@ -114,11 +124,26 @@ def run_reconciliation_cycle(
                 stop_event=stop_event,
             )
             record_worker_heartbeat("reconciliation_worker", healthy=True)
+            finish_job_run(
+                db,
+                run_id,
+                status="succeeded",
+                started_at=run_started_at,
+                summary=result,
+            )
             return result
-        except Exception:
+        except Exception as exc:
             record_worker_heartbeat("reconciliation_worker", healthy=False)
             if hasattr(db, "rollback"):
                 db.rollback()
+            if run_started_at is not None:
+                finish_job_run(
+                    db,
+                    run_id,
+                    status="failed",
+                    started_at=run_started_at,
+                    error_message=str(exc),
+                )
             raise
         finally:
             if acquired:
