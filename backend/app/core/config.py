@@ -32,4 +32,7 @@ class Settings(BaseSettings):
     RAZORPAY_KEY_SECRET: str
     RAZORPAY_WEBHOOK_SECRET: str | None = None
 
+    LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "json"
+
 settings = Settings()

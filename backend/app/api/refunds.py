@@ -1,3 +1,4 @@
+import logging
 from typing import Literal
 import uuid
 
@@ -138,6 +139,10 @@ def submit_refund(
         )
 
     except Exception:
+        logging.getLogger(__name__).exception(
+            "Refund submission failed",
+            extra={"business_id": str(business_id), "refund_id": str(refund_id)},
+        )
         raise HTTPException(
             status_code=502,
             detail="Unable to confirm refund submission. Check refund status before retrying.",
@@ -178,6 +183,10 @@ def synchronize_refund(
         )
 
     except Exception:
+        logging.getLogger(__name__).exception(
+            "Refund sync failed",
+            extra={"business_id": str(business_id), "refund_id": str(refund_id)},
+        )
         raise HTTPException(
             status_code=502,
             detail="Unable to retrieve refund status from Razorpay",

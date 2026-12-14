@@ -1,3 +1,4 @@
+import logging
 from uuid import UUID
 
 from fastapi import (
@@ -67,7 +68,11 @@ def create(
             payload
         )
 
-    except Exception as error:
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Customer creation failed",
+            extra={"business_id": str(business_id)},
+        )
         raise HTTPException(
             status_code=409,
             detail="Could not create customer. Check whether the email already exists."

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -33,9 +35,14 @@ def register_user(
 ):
     try:
         user = create_user(db, user_data)
+        logging.getLogger(__name__).info(
+            "User registered",
+            extra={"user_id": str(user.id)},
+        )
         return user
 
     except ValueError as error:
+        logging.getLogger(__name__).warning("User registration rejected: %s", error)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(error)

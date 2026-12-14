@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -15,6 +16,8 @@ from app.models.refund import Refund
 from app.services.order_payment_service import (
     recalculate_order_payment_status,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def enqueue_razorpay_webhook(
@@ -56,11 +59,19 @@ def enqueue_razorpay_webhook(
         db.commit()
 
         if inserted_event_id is None:
+            logger.info(
+                "Duplicate webhook ignored",
+                extra={"event_id": normalized_event_id, "event_type": event_type},
+            )
             return {
                 "message": "Duplicate webhook ignored",
                 "event_id": normalized_event_id,
             }
 
+        logger.info(
+            "Webhook accepted for processing",
+            extra={"event_id": normalized_event_id, "event_type": event_type},
+        )
         return {
             "message": "Webhook accepted for processing",
             "event_id": normalized_event_id,

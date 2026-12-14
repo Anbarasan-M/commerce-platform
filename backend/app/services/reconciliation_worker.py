@@ -2,11 +2,13 @@ import argparse
 import logging
 import signal
 import threading
+import time
 from typing import Callable, Sequence
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.logging import configure_logging
 from app.database.database import SessionLocal
 from app.services.reconciliation_runner import (
     DEFAULT_PAYMENT_BATCH_SIZE,
@@ -182,6 +184,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for the standalone reconciliation worker process."""
+    configure_logging()
     args = _build_arg_parser().parse_args(argv)
     if args.interval_seconds <= 0:
         raise ValueError("interval_seconds must be positive")

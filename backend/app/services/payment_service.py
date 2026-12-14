@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from decimal import Decimal
@@ -20,6 +21,8 @@ from app.services.pagination import (
     build_paginated_response,
     paginate_select,
 )
+
+logger = logging.getLogger(__name__)
 
 
 PAYMENT_SORT_COLUMNS = {
@@ -92,6 +95,17 @@ def initiate_payment(
         db.add(payment)
         db.commit()
         db.refresh(payment)
+
+        logger.info(
+            "Payment initiated",
+            extra={
+                "business_id": str(order.business_id),
+                "order_id": str(order.id),
+                "payment_id": str(payment.id),
+                "provider": payment.provider,
+                "amount": str(payment.amount),
+            },
+        )
 
         return payment
 
@@ -311,9 +325,21 @@ def verify_payment(
         }
 
         order.payment_status = "paid"
+        captured_order_id = str(order.id)
+        captured_payment_id = str(payment.id)
 
         db.commit()
         db.refresh(payment)
+
+        logger.info(
+            "Payment captured via verification",
+            extra={
+                "business_id": str(business_id),
+                "order_id": captured_order_id,
+                "payment_id": captured_payment_id,
+                "provider_payment_id": razorpay_payment_id,
+            },
+        )
 
         return payment
 

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Request, Header, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -39,12 +41,20 @@ async def razorpay_webhook(
     try:
         payload = await request.json()
     except Exception:
+        logging.getLogger(__name__).warning(
+            "Rejected Razorpay webhook with invalid JSON",
+            extra={"event_id": x_razorpay_event_id},
+        )
         raise HTTPException(
             status_code=400,
             detail="Invalid webhook JSON",
         )
 
     if not isinstance(payload, dict):
+        logging.getLogger(__name__).warning(
+            "Rejected Razorpay webhook with non-object JSON payload",
+            extra={"event_id": x_razorpay_event_id},
+        )
         raise HTTPException(
             status_code=400,
             detail="Invalid webhook payload",
@@ -58,6 +68,11 @@ async def razorpay_webhook(
         )
 
     except ValueError as exc:
+        logging.getLogger(__name__).warning(
+            "Rejected Razorpay webhook: %s",
+            exc,
+            extra={"event_id": x_razorpay_event_id},
+        )
         raise HTTPException(
             status_code=400,
             detail=str(exc),

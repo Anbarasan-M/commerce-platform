@@ -225,6 +225,12 @@ def process_pending_webhook_events(
     db.commit()
 
     counts = {"claimed": len(claimed_ids), "processed": 0, "ignored": 0, "failed": 0}
+    batch_start = datetime.now(timezone.utc)
+    logger.info(
+        "Claimed %d webhook events",
+        len(claimed_ids),
+        extra={"lease_token": lease_token, "claimed": len(claimed_ids)},
+    )
 
     for idx, event_pk in enumerate(claimed_ids):
         if stop_event is not None and stop_event.is_set():
@@ -392,6 +398,18 @@ def process_pending_webhook_events(
 
             counts["failed"] += 1
 
+    duration_ms = round(
+        (datetime.now(timezone.utc) - batch_start).total_seconds() * 1000,
+        2,
+    )
+    logger.info(
+        "Completed webhook batch",
+        extra={
+            "lease_token": lease_token,
+            "duration_ms": duration_ms,
+            **counts,
+        },
+    )
     return counts
 
 

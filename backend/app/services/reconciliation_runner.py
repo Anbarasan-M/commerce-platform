@@ -199,10 +199,24 @@ def run_reconciliation(
         stop_event=stop_event,
     )
 
-    return {
+    summary = {
         "payments": payment_summary,
         "refunds": refund_summary,
     }
+    logger.info(
+        "Reconciliation batch completed",
+        extra={
+            "payments_checked": payment_summary["checked"],
+            "payments_reconciled": payment_summary["reconciled"],
+            "payments_mismatch": payment_summary["mismatch"],
+            "payments_failed": payment_summary["failed"],
+            "refunds_checked": refund_summary["checked"],
+            "refunds_reconciled": refund_summary["reconciled"],
+            "refunds_mismatch": refund_summary["mismatch"],
+            "refunds_failed": refund_summary["failed"],
+        },
+    )
+    return summary
 
 
 def run_reconciliation_job() -> dict:

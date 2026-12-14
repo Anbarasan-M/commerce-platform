@@ -249,6 +249,16 @@ def checkout_cart(
 
         db.refresh(order)
 
+        logger.info(
+            "Order created via checkout",
+            extra={
+                "business_id": str(order.business_id),
+                "store_id": str(order.store_id),
+                "order_id": str(order.id),
+                "total_amount": str(order.total_amount),
+            },
+        )
+
         return get_order_details(
             db,
             order

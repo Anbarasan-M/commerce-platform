@@ -1,7 +1,16 @@
-from fastapi import FastAPI
+import logging
+import time
+import uuid
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
+from app.core.logging import (
+    configure_logging,
+    reset_request_id,
+    set_request_id,
+)
 from app.api.auth import router as auth_router
 from app.api.businesses import router as businesses_router
 from app.api.stores import router as stores_router
@@ -17,6 +26,9 @@ from app.api.payment_webhooks import router as payment_webhooks_router
 from app.api.refunds import router as refunds_router
 from app.api.shipments import router as shipments_router
 from app.api.returns import router as returns_router
+
+configure_logging()
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Commerce Platform API",
@@ -35,8 +47,51 @@ app.add_middleware(
         "X-Cart-Session",
         "X-Razorpay-Signature",
         "x-razorpay-event-id",
+        "X-Request-ID",
     ],
+    expose_headers=["X-Request-ID"],
 )
+
+
+@app.middleware("http")
+async def request_logging_middleware(request: Request, call_next):
+    request_id = (request.headers.get("X-Request-ID") or "").strip() or uuid.uuid4().hex
+    token = set_request_id(request_id)
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        logger.exception(
+            "HTTP request failed: %s %s",
+            request.method,
+            request.url.path,
+            extra={
+                "http_method": request.method,
+                "http_path": request.url.path,
+                "duration_ms": duration_ms,
+            },
+        )
+        raise
+    else:
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        logger.info(
+            "HTTP %s %s -> %s (%.2fms)",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+            extra={
+                "http_method": request.method,
+                "http_path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        reset_request_id(token)
 
 app.include_router(shipments_router)
 app.include_router(auth_router)
