@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
+from app.core.error_handling import register_exception_handlers
 from app.core.logging import (
     configure_logging,
     reset_request_id,
@@ -35,6 +36,7 @@ app = FastAPI(
     description="Multi-tenant commerce SaaS platform",
     version="0.1.0",
 )
+register_exception_handlers(app)
 
 app.add_middleware(
     CORSMiddleware,
