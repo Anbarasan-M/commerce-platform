@@ -30,6 +30,9 @@ def test_json_formatter_and_sensitive_data_redaction():
         record.order_id = "ord_123"
         record.password = "PlainPassword1!"
         record.token = "jwt_secret_token"
+        record.customer_email = "alice@example.com"
+        record.customer_phone = "+919876543210"
+        record.razorpay_key_secret = "rzp_secret_123"
         record.nested = {"razorpay_signature": "sig_abc", "status": "ok"}
 
         assert RequestContextFilter().filter(record) is True
@@ -45,6 +48,9 @@ def test_json_formatter_and_sensitive_data_redaction():
         assert parsed["order_id"] == "ord_123"
         assert parsed["password"] == "[REDACTED]"
         assert parsed["token"] == "[REDACTED]"
+        assert parsed["customer_email"] == "[REDACTED]"
+        assert parsed["customer_phone"] == "[REDACTED]"
+        assert parsed["razorpay_key_secret"] == "[REDACTED]"
         assert parsed["nested"]["razorpay_signature"] == "[REDACTED]"
         assert parsed["nested"]["status"] == "ok"
     finally:

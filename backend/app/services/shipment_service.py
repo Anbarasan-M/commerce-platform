@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from sqlalchemy import select, func
@@ -554,6 +555,15 @@ def cancel_shipment(
 
         db.commit()
         db.refresh(shipment)
+
+        logging.getLogger(__name__).info(
+            "Shipment cancelled",
+            extra={
+                "business_id": str(business_id),
+                "order_id": str(shipment.order_id),
+                "shipment_id": str(shipment.id),
+            },
+        )
 
         return shipment
 

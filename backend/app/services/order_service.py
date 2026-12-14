@@ -620,6 +620,15 @@ def update_order_status(
 
         db.refresh(order)
 
+        logger.info(
+            "Order status updated",
+            extra={
+                "business_id": str(business_id),
+                "order_id": str(order.id),
+                "status": order.status,
+            },
+        )
+
         return order
 
     except Exception:

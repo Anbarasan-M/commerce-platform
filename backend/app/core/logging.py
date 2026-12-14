@@ -24,6 +24,14 @@ SENSITIVE_KEYS = frozenset(
         "razorpay_key_secret",
         "razorpay_webhook_secret",
         "jwt_secret_key",
+        "email",
+        "customer_email",
+        "customer_phone",
+        "phone",
+        "shipping_address",
+        "card",
+        "card_number",
+        "cvv",
     }
 )
 
