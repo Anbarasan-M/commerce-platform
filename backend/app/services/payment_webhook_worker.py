@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import correlation_scope
 from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.services.health_service import record_worker_heartbeat
 from app.services.payment_webhook_service import process_razorpay_webhook_event
 
 logger = logging.getLogger(__name__)
@@ -213,6 +214,7 @@ def process_pending_webhook_events(
     )
 
     if not claimed_events:
+        record_worker_heartbeat("webhook_worker", healthy=True, details={"claimed": 0})
         return {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
 
     claimed_ids = []
@@ -411,6 +413,11 @@ def process_pending_webhook_events(
             "duration_ms": duration_ms,
             **counts,
         },
+    )
+    record_worker_heartbeat(
+        "webhook_worker",
+        healthy=True,
+        details={"duration_ms": duration_ms, **counts},
     )
     return counts
 

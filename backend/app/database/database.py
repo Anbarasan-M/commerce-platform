@@ -16,6 +16,9 @@ def _build_engine_kwargs() -> dict:
                 "max_overflow": settings.DB_MAX_OVERFLOW,
                 "pool_timeout": settings.DB_POOL_TIMEOUT,
                 "pool_recycle": settings.DB_POOL_RECYCLE,
+                "connect_args": {
+                    "connect_timeout": max(1, int(settings.HEALTH_DB_TIMEOUT_SECONDS)),
+                },
             }
         )
     return kwargs

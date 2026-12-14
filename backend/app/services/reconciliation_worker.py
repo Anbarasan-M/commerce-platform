@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import configure_logging, correlation_scope
 from app.database.database import SessionLocal
+from app.services.health_service import record_worker_heartbeat
 from app.services.reconciliation_runner import (
     DEFAULT_PAYMENT_BATCH_SIZE,
     DEFAULT_PAYMENT_STALE_MINUTES,
@@ -104,7 +105,7 @@ def run_reconciliation_cycle(
                 )
                 return {"skipped": True, "reason": "lock_not_acquired"}
 
-            return run_reconciliation(
+            result = run_reconciliation(
                 db,
                 payment_stale_minutes=payment_stale_minutes,
                 refund_stale_minutes=refund_stale_minutes,
@@ -112,7 +113,10 @@ def run_reconciliation_cycle(
                 refund_batch_size=refund_batch_size,
                 stop_event=stop_event,
             )
+            record_worker_heartbeat("reconciliation_worker", healthy=True)
+            return result
         except Exception:
+            record_worker_heartbeat("reconciliation_worker", healthy=False)
             if hasattr(db, "rollback"):
                 db.rollback()
             raise

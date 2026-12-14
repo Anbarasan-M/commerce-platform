@@ -14,6 +14,7 @@ import app.models  # noqa: F401 - register all SQLAlchemy models on Base.metadat
 from app.core.jwt import create_access_token
 from app.core.rate_limit import reset_rate_limiters
 from app.core.security import hash_password
+from app.services.health_service import reset_worker_heartbeats
 from app.database.base import Base
 from app.database.dependencies import get_db
 from app.main import app as fastapi_app
@@ -57,12 +58,14 @@ TestingSessionLocal = sessionmaker(
 @pytest.fixture()
 def db_session() -> Generator[Session, None, None]:
     reset_rate_limiters()
+    reset_worker_heartbeats()
     Base.metadata.create_all(bind=engine)
     session = TestingSessionLocal()
     try:
         yield session
     finally:
         reset_rate_limiters()
+        reset_worker_heartbeats()
         session.close()
         with engine.begin() as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")

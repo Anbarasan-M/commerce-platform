@@ -35,4 +35,9 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
 
+    HEALTH_DB_TIMEOUT_SECONDS: float = 2.0
+    HEALTH_WEBHOOK_STALE_SECONDS: int = 300
+    HEALTH_WORKER_HEARTBEAT_TTL_SECONDS: int = 120
+    HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS: int = 900
+
 settings = Settings()

@@ -27,6 +27,7 @@ from app.api.payment_webhooks import router as payment_webhooks_router
 from app.api.refunds import router as refunds_router
 from app.api.shipments import router as shipments_router
 from app.api.returns import router as returns_router
+from app.api.health import router as health_router
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -110,16 +111,10 @@ app.include_router(payments_router)
 app.include_router(payment_webhooks_router)
 app.include_router(refunds_router)
 app.include_router(returns_router)
+app.include_router(health_router)
 
 @app.get("/")
 def root():
     return {
         "message": "Commerce Platform API is running"
-    }
-
-
-@app.get("/health")
-def health_check():
-    return {
-        "status": "healthy"
     }

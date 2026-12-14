@@ -502,7 +502,7 @@ def test_fastapi_app_does_not_start_reconciliation_scheduler(monkeypatch):
     monkeypatch.setattr(runner_module, "run_reconciliation_job", spy_job)
 
     with TestClient(main_module.app) as test_client:
-        resp = test_client.get("/health")
+        resp = test_client.get("/health/live")
         assert resp.status_code == 200
 
     assert called == 0
