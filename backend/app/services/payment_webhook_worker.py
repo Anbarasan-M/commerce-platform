@@ -3,6 +3,8 @@ import logging
 import threading
 from typing import Callable
 import uuid
+import signal
+from app.core.logging import configure_logging
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
@@ -492,3 +494,27 @@ def run_webhook_worker_loop(
 
         if stop_event.wait(poll_interval_seconds):
             break
+
+
+def main() -> None:
+    configure_logging()
+
+    stop_event = threading.Event()
+
+    def handle_shutdown(signum, frame):
+        logger.info("Webhook worker shutdown signal received: %s", signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+
+    logger.info("Starting payment webhook worker")
+
+    try:
+        run_webhook_worker_loop(stop_event=stop_event)
+    finally:
+        logger.info("Payment webhook worker stopped")
+
+
+if __name__ == "__main__":
+    main()
