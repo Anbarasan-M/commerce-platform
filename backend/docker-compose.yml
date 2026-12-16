@@ -1,0 +1,103 @@
+services:
+
+  # 1. PostgreSQL Database
+  postgres:
+    image: postgres:17
+    container_name: commerce-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+
+  # 2. Database Migrations
+  migrate:
+    build: .
+    image: commerce-platform-api:1.0
+
+    command: alembic upgrade head
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+
+  # 3. FastAPI Application
+  api:
+    image: commerce-platform-api:1.0
+    container_name: commerce-api
+    restart: unless-stopped
+
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    ports:
+      - "8000:8000"
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+  # 4. Payment Webhook Worker
+  webhook-worker:
+    image: commerce-platform-api:1.0
+    container_name: commerce-webhook-worker
+    restart: unless-stopped
+
+    command: python -m app.services.payment_webhook_worker
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+  # 5. Reconciliation Worker
+  reconciliation-worker:
+    image: commerce-platform-api:1.0
+    container_name: commerce-reconciliation-worker
+    restart: unless-stopped
+
+    command: python -m app.services.reconciliation_worker
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+volumes:
+  postgres_data:
