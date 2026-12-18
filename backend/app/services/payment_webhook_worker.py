@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import logging
 import threading
 from typing import Callable
@@ -18,7 +19,10 @@ from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.health_service import record_worker_heartbeat
 from app.services.job_monitoring_service import finish_job_run, start_job_run
-from app.services.payment_service import PaymentCaptureConflictError
+from app.services.payment_service import (
+    PaymentCaptureConflictError,
+    record_payment_capture_conflict,
+)
 from app.services.payment_webhook_service import process_razorpay_webhook_event
 from app.services.reconciliation_log_service import create_reconciliation_log
 
@@ -372,66 +376,148 @@ def process_pending_webhook_events(
                 and failed_event.status == "processing"
                 and failed_event.lease_token == lease_token
             ):
+                cur_attempts = failed_event.attempt_count
                 is_capture_conflict = isinstance(exc, PaymentCaptureConflictError)
                 if is_capture_conflict:
-                    create_reconciliation_log(
-                        db=db,
-                        entity_type="payment",
-                        entity_id=exc.payment_id,
-                        provider=exc.provider,
-                        previous_status=exc.previous_status,
-                        gateway_status=exc.gateway_status,
-                        resulting_status=exc.previous_status,
-                        result="mismatch",
-                        error=str(exc),
-                    )
-
-                fail_now = datetime.now(timezone.utc)
-                next_attempts = failed_event.attempt_count + 1
-                if not is_capture_conflict and next_attempts < max_attempts:
-                    backoff = calculate_retry_delay_seconds(
-                        next_attempts,
-                        base_backoff_seconds=base_backoff_seconds,
-                        max_backoff_seconds=max_backoff_seconds,
-                    )
-                    next_retry = fail_now + timedelta(seconds=backoff)
-                    logger.warning(
-                        "Webhook event %s (%s) failed on attempt %d/%d; scheduling retry in %ds",
-                        failed_event.event_id,
-                        event_pk,
-                        next_attempts,
-                        max_attempts,
-                        backoff,
-                    )
+                    # Close read snapshot so conflict persistence runs in a clean fresh transaction.
+                    db.rollback()
+                    try:
+                        record_payment_capture_conflict(
+                            db,
+                            payment_id=exc.payment_id,
+                            gateway_payment_id=exc.gateway_payment_id or "",
+                            captured_amount=(
+                                exc.captured_amount
+                                if exc.captured_amount is not None
+                                else Decimal("0.00")
+                            ),
+                            currency=exc.currency or "",
+                            provider=exc.provider,
+                            provider_order_id=exc.provider_order_id,
+                            gateway_response=exc.gateway_response,
+                            detected_via=exc.detected_via,
+                            commit=False,
+                        )
+                        create_reconciliation_log(
+                            db=db,
+                            entity_type="payment",
+                            entity_id=exc.payment_id,
+                            provider=exc.provider,
+                            previous_status=exc.previous_status,
+                            gateway_status=exc.gateway_status,
+                            resulting_status=exc.previous_status,
+                            result="mismatch",
+                            error=str(exc),
+                        )
+                        terminal_attempts = max(cur_attempts + 1, max_attempts)
+                        updated = db.execute(
+                            update(PaymentWebhookEvent)
+                            .where(
+                                PaymentWebhookEvent.id == event_pk,
+                                PaymentWebhookEvent.status == "processing",
+                                PaymentWebhookEvent.lease_token == lease_token,
+                            )
+                            .values(
+                                attempt_count=terminal_attempts,
+                                status="failed",
+                                processing_error=str(exc),
+                                locked_until=None,
+                                lease_token=None,
+                                next_retry_at=None,
+                            )
+                        )
+                        if updated.rowcount == 0:
+                            db.rollback()
+                        else:
+                            db.commit()
+                            logger.error(
+                                "Webhook event %s (%s) recorded capture conflict and stopped automatic retries",
+                                failed_event.event_id,
+                                event_pk,
+                            )
+                    except Exception as conflict_exc:
+                        logger.exception(
+                            "Failed to persist capture conflict for webhook event %s (%s); scheduling recoverable retry",
+                            event.event_id,
+                            event_pk,
+                        )
+                        db.rollback()
+                        fail_now = datetime.now(timezone.utc)
+                        next_attempts = cur_attempts + 1
+                        if next_attempts < max_attempts:
+                            backoff = calculate_retry_delay_seconds(
+                                next_attempts,
+                                base_backoff_seconds=base_backoff_seconds,
+                                max_backoff_seconds=max_backoff_seconds,
+                            )
+                            next_retry = fail_now + timedelta(seconds=backoff)
+                        else:
+                            next_retry = None
+                        db.execute(
+                            update(PaymentWebhookEvent)
+                            .where(
+                                PaymentWebhookEvent.id == event_pk,
+                                PaymentWebhookEvent.status == "processing",
+                                PaymentWebhookEvent.lease_token == lease_token,
+                            )
+                            .values(
+                                attempt_count=next_attempts,
+                                status="failed",
+                                processing_error=(
+                                    f"Conflict persistence failed ({conflict_exc}); "
+                                    f"original error: {exc}"
+                                ),
+                                locked_until=None,
+                                lease_token=None,
+                                next_retry_at=next_retry,
+                            )
+                        )
+                        db.commit()
                 else:
-                    if is_capture_conflict:
-                        next_attempts = max(next_attempts, max_attempts)
-                    next_retry = None
-                    logger.error(
-                        "Webhook event %s (%s) reached terminal failure after %d/%d attempts",
-                        failed_event.event_id,
-                        event_pk,
-                        next_attempts,
-                        max_attempts,
-                    )
+                    fail_now = datetime.now(timezone.utc)
+                    next_attempts = cur_attempts + 1
+                    if next_attempts < max_attempts:
+                        backoff = calculate_retry_delay_seconds(
+                            next_attempts,
+                            base_backoff_seconds=base_backoff_seconds,
+                            max_backoff_seconds=max_backoff_seconds,
+                        )
+                        next_retry = fail_now + timedelta(seconds=backoff)
+                        logger.warning(
+                            "Webhook event %s (%s) failed on attempt %d/%d; scheduling retry in %ds",
+                            failed_event.event_id,
+                            event_pk,
+                            next_attempts,
+                            max_attempts,
+                            backoff,
+                        )
+                    else:
+                        next_retry = None
+                        logger.error(
+                            "Webhook event %s (%s) reached terminal failure after %d/%d attempts",
+                            failed_event.event_id,
+                            event_pk,
+                            next_attempts,
+                            max_attempts,
+                        )
 
-                db.execute(
-                    update(PaymentWebhookEvent)
-                    .where(
-                        PaymentWebhookEvent.id == event_pk,
-                        PaymentWebhookEvent.status == "processing",
-                        PaymentWebhookEvent.lease_token == lease_token,
+                    db.execute(
+                        update(PaymentWebhookEvent)
+                        .where(
+                            PaymentWebhookEvent.id == event_pk,
+                            PaymentWebhookEvent.status == "processing",
+                            PaymentWebhookEvent.lease_token == lease_token,
+                        )
+                        .values(
+                            attempt_count=next_attempts,
+                            status="failed",
+                            processing_error=str(exc),
+                            locked_until=None,
+                            lease_token=None,
+                            next_retry_at=next_retry,
+                        )
                     )
-                    .values(
-                        attempt_count=next_attempts,
-                        status="failed",
-                        processing_error=str(exc),
-                        locked_until=None,
-                        lease_token=None,
-                        next_retry_at=next_retry,
-                    )
-                )
-                db.commit()
+                    db.commit()
 
             counts["failed"] += 1
 

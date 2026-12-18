@@ -220,6 +220,160 @@ def ensure_reservations_for_marketplace_order(
     return reactivated
 
 
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def revalidate_and_reactivate_reservations_for_recovery(
+    db: Session,
+    *,
+    marketplace_order_id: UUID,
+    now: datetime | None = None,
+    expires_at: datetime | None = None,
+    reservation_error_cls: type[Exception] = ValueError,
+    insufficient_inventory_error_cls: type[Exception] = ValueError,
+) -> int:
+    """
+    Strictly validate all OrderItem reservations and re-reserve released stock
+    for Option A orphaned-capture recovery.
+
+    Canonical lock order: caller MUST already hold
+      Order -> SellerOrder (id ASC) -> Payment (id ASC) -> PaymentCaptureConflict (id ASC).
+    This helper acquires locks in canonical order:
+      Inventory (variant_id ASC) -> InventoryReservation (id ASC)
+    with populate_existing=True.
+    """
+    current_now = _normalize_utc(now or datetime.now(timezone.utc))
+    new_expiry = _normalize_utc(expires_at or default_reservation_expiry(current_now))
+
+    order_items = (
+        db.execute(
+            select(OrderItem)
+            .where(OrderItem.order_id == marketplace_order_id)
+            .order_by(OrderItem.variant_id.asc(), OrderItem.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not order_items:
+        raise reservation_error_cls(
+            "Marketplace order has no items eligible for inventory recovery"
+        )
+
+    variant_ids: list[UUID] = []
+    for item in order_items:
+        if item.variant_id is None:
+            raise reservation_error_cls(
+                f"Product variant unavailable for order item {item.id}"
+            )
+        variant_ids.append(item.variant_id)
+
+    unique_variant_ids = sorted(set(variant_ids))
+    inventories = (
+        db.execute(
+            select(Inventory)
+            .where(Inventory.variant_id.in_(unique_variant_ids))
+            .order_by(Inventory.variant_id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    inv_by_variant = {inv.variant_id: inv for inv in inventories}
+    for vid in unique_variant_ids:
+        if vid not in inv_by_variant:
+            raise insufficient_inventory_error_cls(
+                f"Inventory record missing for variant {vid}"
+            )
+
+    reservations = (
+        db.execute(
+            select(InventoryReservation)
+            .where(InventoryReservation.marketplace_order_id == marketplace_order_id)
+            .order_by(InventoryReservation.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    res_by_item = {res.order_item_id: res for res in reservations}
+    if len(reservations) != len(order_items):
+        raise reservation_error_cls(
+            "Inventory reservations do not match marketplace order items"
+        )
+
+    # Validate every order item's reservation before applying mutations
+    ordered_pairs: list[tuple[OrderItem, InventoryReservation, Inventory]] = []
+    for item in order_items:
+        res = res_by_item.get(item.id)
+        if res is None:
+            raise reservation_error_cls(
+                f"Missing inventory reservation for order item {item.id}"
+            )
+        if res.variant_id != item.variant_id or res.seller_order_id != item.seller_order_id:
+            raise reservation_error_cls(
+                f"Invalid inventory reservation association for order item {item.id}"
+            )
+        if res.quantity != item.quantity or res.quantity <= 0:
+            raise reservation_error_cls(
+                f"Invalid reservation quantity for order item {item.id}"
+            )
+        if res.consumed_quantity > 0 or res.status in {"consumed", "partially_consumed"}:
+            raise reservation_error_cls(
+                f"Cannot recover order: reservation for item {item.id} is already consumed"
+            )
+        if res.status == "expired":
+            raise reservation_error_cls(
+                f"Cannot recover order: reservation for item {item.id} has expired"
+            )
+        if res.status not in {"released", "reserved"}:
+            raise reservation_error_cls(
+                f"Cannot recover order: unexpected reservation status '{res.status}'"
+            )
+        if res.status == "reserved" and _normalize_utc(res.expires_at) <= current_now:
+            raise reservation_error_cls(
+                f"Cannot recover order: reservation for item {item.id} has expired"
+            )
+        inv = inv_by_variant[item.variant_id]
+        ordered_pairs.append((item, res, inv))
+
+    reserved_required_by_variant: dict[UUID, int] = {}
+    for _, res, _ in ordered_pairs:
+        if res.status == "reserved":
+            reserved_required_by_variant[res.variant_id] = (
+                reserved_required_by_variant.get(res.variant_id, 0) + res.quantity
+            )
+
+    for vid, needed in reserved_required_by_variant.items():
+        inv = inv_by_variant[vid]
+        if inv.reserved_quantity < needed or inv.reserved_quantity > inv.quantity_on_hand:
+            raise insufficient_inventory_error_cls(
+                f"Inventory reservation inconsistency for variant {vid}"
+            )
+
+    reactivated = 0
+    for item, res, inv in ordered_pairs:
+        if res.status == "reserved":
+            continue
+
+        available = inv.quantity_on_hand - inv.reserved_quantity
+        if res.quantity > available:
+            raise insufficient_inventory_error_cls(
+                f"Insufficient available inventory to recover variant {item.variant_id}"
+            )
+        inv.reserved_quantity += res.quantity
+        res.status = "reserved"
+        res.released_at = None
+        res.expires_at = new_expiry
+        reactivated += 1
+
+    return reactivated
+
+
 def consume_inventory_for_order_item(
     db: Session,
     *,

@@ -17,6 +17,7 @@ from app.schemas.payment import (
 )
 from app.services.marketplace_customer_service import get_or_create_marketplace_customer
 from app.services.payment_service import (
+    PaymentCaptureConflictError,
     create_marketplace_razorpay_order,
     initiate_marketplace_payment,
     list_marketplace_order_payments,
@@ -31,11 +32,12 @@ router = APIRouter(
 
 def _http_error_for_value_error(exc: ValueError) -> HTTPException:
     msg = str(exc)
-    code = (
-        status.HTTP_404_NOT_FOUND
-        if "not found" in msg.lower()
-        else status.HTTP_400_BAD_REQUEST
-    )
+    if isinstance(exc, PaymentCaptureConflictError):
+        code = status.HTTP_409_CONFLICT
+    elif "not found" in msg.lower():
+        code = status.HTTP_404_NOT_FOUND
+    else:
+        code = status.HTTP_400_BAD_REQUEST
     return HTTPException(status_code=code, detail=msg)
 
 

@@ -1,15 +1,22 @@
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 import uuid
-from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.metrics import payments_captured_total
 from app.models.order import Order
 from app.models.payment import Payment
+from app.models.payment_capture_conflict import PaymentCaptureConflict
+from app.models.refund import Refund
+from app.models.seller_ledger_entry import SellerLedgerEntry
 from app.models.seller_order import SellerOrder
+from app.models.user import User
 from app.services.commission_service import (
     allocate_gateway_fee_deterministically,
     snapshot_seller_order_commission,
@@ -17,8 +24,10 @@ from app.services.commission_service import (
 from app.services.inventory_reservation_service import (
     ensure_reservations_for_marketplace_order,
     release_reservations_for_marketplace_order,
+    revalidate_and_reactivate_reservations_for_recovery,
 )
 from app.services.ledger_service import post_seller_order_capture_entries
+from app.services.marketplace_order_service import recalculate_marketplace_order_status
 from app.services.order_payment_service import recalculate_order_payment_status
 from app.services.pagination import (
     apply_sorting,
@@ -30,10 +39,39 @@ from app.services.payment_gateway import (
     get_razorpay_client,
     verify_razorpay_signature,
 )
+from app.services.reconciliation_log_service import create_reconciliation_log
 
 logger = logging.getLogger(__name__)
 
 MONEY_QUANT = Decimal("0.01")
+CAPTURE_CONFLICT_SOURCES = {"webhook", "reconciliation", "verification"}
+_SAFE_GATEWAY_CAPTURE_KEYS = (
+    "id",
+    "entity",
+    "amount",
+    "currency",
+    "status",
+    "order_id",
+    "method",
+    "captured",
+    "fee",
+    "tax",
+    "amount_refunded",
+    "refund_status",
+    "acquirer_data",
+    "error_code",
+    "error_description",
+    "error_reason",
+    "created_at",
+)
+
+
+def _sanitize_gateway_capture_payload(payload: dict | None) -> dict | None:
+    """Keep only non-sensitive payment capture attributes for conflict auditing."""
+    if not isinstance(payload, dict):
+        return None
+    sanitized = {k: payload[k] for k in _SAFE_GATEWAY_CAPTURE_KEYS if k in payload}
+    return sanitized or None
 
 
 class PaymentCaptureConflictError(ValueError):
@@ -47,12 +85,298 @@ class PaymentCaptureConflictError(ValueError):
         provider: str,
         previous_status: str,
         gateway_status: str | None = "captured",
+        order_id: uuid.UUID | None = None,
+        provider_order_id: str | None = None,
+        gateway_payment_id: str | None = None,
+        captured_amount: Decimal | None = None,
+        currency: str | None = None,
+        gateway_response: dict | None = None,
+        detected_via: str = "webhook",
     ) -> None:
         super().__init__(message)
         self.payment_id = payment_id
+        self.order_id = order_id
         self.provider = provider
+        self.provider_order_id = provider_order_id
+        self.gateway_payment_id = gateway_payment_id
+        self.captured_amount = captured_amount
+        self.currency = currency
+        self.gateway_response = _sanitize_gateway_capture_payload(gateway_response)
         self.previous_status = previous_status
-        self.gateway_status = gateway_status
+        self.gateway_status = gateway_status or "captured"
+        self.detected_via = detected_via
+
+
+class RecoveryEligibilityError(ValueError):
+    """Base domain error when an orphaned capture conflict cannot be safely recovered."""
+
+
+class CaptureConflictNotFoundError(RecoveryEligibilityError):
+    """Raised when the target PaymentCaptureConflict record does not exist."""
+
+
+class CaptureConflictAlreadyResolvedError(RecoveryEligibilityError):
+    """Raised when the conflict is already resolved in a non-recoverable state."""
+
+
+class GatewayPaymentNotCapturedError(RecoveryEligibilityError):
+    """Raised when the gateway reports payment is not captured or is refunded."""
+
+
+class GatewayPaymentMismatchError(RecoveryEligibilityError):
+    """Raised when gateway order ID, payment ID, provider, amount, or currency mismatches."""
+
+
+class CompetingPaymentError(RecoveryEligibilityError):
+    """Raised when another payment attempt makes recovering the order unsafe."""
+
+
+class InvalidRecoveryOrderStateError(RecoveryEligibilityError):
+    """Raised when the parent Order, SellerOrders, or financial records block recovery."""
+
+
+class ReservationRecoveryError(RecoveryEligibilityError):
+    """Raised when item reservations are expired, consumed, missing, or invalid."""
+
+
+class InsufficientRecoveryInventoryError(RecoveryEligibilityError):
+    """Raised when on-hand available stock is insufficient to re-reserve the order."""
+
+
+class DuplicateGatewayPaymentOwnershipError(RecoveryEligibilityError):
+    """Raised when the captured gateway payment ID belongs to a different local Payment."""
+
+
+def _require_recovery_marketplace_admin(actor_user: User | None) -> User:
+    if (
+        actor_user is None
+        or not getattr(actor_user, "is_active", False)
+        or "MARKETPLACE_ADMIN" not in actor_user.role_names
+    ):
+        raise PermissionError(
+            "Only active MARKETPLACE_ADMIN can recover orphaned capture conflicts"
+        )
+    return actor_user
+
+
+def record_payment_capture_conflict_locked(
+    db: Session,
+    *,
+    order: Order,
+    payment: Payment,
+    gateway_payment_id: str,
+    captured_amount: Decimal,
+    currency: str,
+    provider: str = "razorpay",
+    provider_order_id: str | None = None,
+    gateway_response: dict | None = None,
+    detected_via: str = "webhook",
+) -> PaymentCaptureConflict:
+    """
+    Idempotently record or return an existing PaymentCaptureConflict while caller
+    already holds Order -> SellerOrder (id ASC) -> Payment (id ASC) locks.
+
+    Locks PaymentCaptureConflict (id ASC) in canonical order, validates financial/provider
+    identifiers, and never reopens or overwrites 'recovered'/'refunded' conflicts.
+    """
+    clean_provider = (provider or "").strip().lower()
+    clean_gpid = (gateway_payment_id or "").strip()
+    clean_currency = (currency or "").strip().upper()
+    clean_via = (detected_via or "").strip().lower()
+
+    if not clean_gpid or len(clean_gpid) > 255:
+        raise ValueError("Invalid gateway payment ID for capture conflict")
+    if clean_provider != (payment.provider or "").strip().lower():
+        raise ValueError("Conflict provider mismatch")
+    if clean_via not in CAPTURE_CONFLICT_SOURCES:
+        raise ValueError("Invalid capture conflict detection source")
+    if payment.order_id != order.id:
+        raise ValueError("Payment does not belong to parent order")
+
+    clean_provider_oid = (
+        provider_order_id.strip() if isinstance(provider_order_id, str) and provider_order_id.strip() else payment.provider_order_id
+    )
+    if (
+        provider_order_id is not None
+        and payment.provider_order_id
+        and clean_provider_oid != payment.provider_order_id
+    ):
+        raise ValueError("Razorpay order ID mismatch")
+
+    quant_amount = Decimal(str(captured_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    if quant_amount <= Decimal("0.00"):
+        raise ValueError("Captured conflict amount must be positive")
+    payment_amount = Decimal(str(payment.amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    if quant_amount != payment_amount:
+        raise ValueError("Payment amount mismatch")
+    if clean_currency != (payment.currency or "").strip().upper():
+        raise ValueError("Payment currency mismatch")
+
+    # Prevent associating a gateway payment ID that already belongs to another local Payment.
+    other_payment_owner = db.execute(
+        select(Payment.id)
+        .where(
+            Payment.provider == payment.provider,
+            Payment.provider_payment_id == clean_gpid,
+            Payment.id != payment.id,
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if other_payment_owner is not None:
+        raise ValueError("Gateway payment ID belongs to another payment")
+
+    # Acquire canonical PaymentCaptureConflict lock after Payment lock.
+    existing_conflicts = (
+        db.execute(
+            select(PaymentCaptureConflict)
+            .where(PaymentCaptureConflict.payment_id == payment.id)
+            .order_by(PaymentCaptureConflict.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    existing = next(
+        (c for c in existing_conflicts if c.gateway_payment_id == clean_gpid),
+        None,
+    )
+    if existing is not None:
+        return existing
+
+    if payment.status != "failed":
+        raise ValueError(
+            f"Capture conflict can only be recorded for failed payments, not '{payment.status}'"
+        )
+
+    sanitized_response = _sanitize_gateway_capture_payload(gateway_response)
+    dialect = db.get_bind().dialect.name
+    values = {
+        "id": uuid.uuid4(),
+        "payment_id": payment.id,
+        "order_id": order.id,
+        "provider": clean_provider,
+        "provider_order_id": clean_provider_oid,
+        "gateway_payment_id": clean_gpid,
+        "captured_amount": quant_amount,
+        "currency": clean_currency,
+        "detected_via": clean_via,
+        "gateway_response": sanitized_response,
+        "status": "open",
+    }
+
+    if dialect == "postgresql":
+        stmt = (
+            pg_insert(PaymentCaptureConflict)
+            .values(**values)
+            .on_conflict_do_nothing(
+                constraint="uq_capture_conflict_payment_gateway_pid"
+            )
+        )
+    elif dialect == "sqlite":
+        stmt = (
+            sqlite_insert(PaymentCaptureConflict)
+            .values(**values)
+            .on_conflict_do_nothing(
+                index_elements=["payment_id", "gateway_payment_id"]
+            )
+        )
+    else:
+        raise RuntimeError(f"Unsupported database dialect: {dialect}")
+
+    db.execute(stmt)
+    db.flush()
+
+    return (
+        db.execute(
+            select(PaymentCaptureConflict)
+            .where(
+                PaymentCaptureConflict.payment_id == payment.id,
+                PaymentCaptureConflict.gateway_payment_id == clean_gpid,
+            )
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one()
+    )
+
+
+def record_payment_capture_conflict(
+    db: Session,
+    *,
+    payment_id: uuid.UUID,
+    gateway_payment_id: str,
+    captured_amount: Decimal,
+    currency: str,
+    provider: str = "razorpay",
+    provider_order_id: str | None = None,
+    gateway_response: dict | None = None,
+    detected_via: str = "webhook",
+    commit: bool = True,
+) -> PaymentCaptureConflict:
+    """
+    Canonically lock Order -> SellerOrder (id ASC) -> Payment (id ASC) -> PaymentCaptureConflict (id ASC)
+    and idempotently persist an orphaned capture conflict.
+    """
+    payment_hint = db.execute(
+        select(Payment.id, Payment.order_id).where(Payment.id == payment_id)
+    ).one_or_none()
+    if payment_hint is None:
+        raise ValueError("Payment record not found")
+
+    hint_order_id = payment_hint.order_id
+    db.rollback()
+
+    try:
+        order = db.execute(
+            select(Order)
+            .where(Order.id == hint_order_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if order is None:
+            raise ValueError("Associated order not found")
+
+        db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalars().all()
+
+        payment = db.execute(
+            select(Payment)
+            .where(Payment.id == payment_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if payment is None:
+            raise ValueError("Payment record not found")
+
+        conflict = record_payment_capture_conflict_locked(
+            db,
+            order=order,
+            payment=payment,
+            gateway_payment_id=gateway_payment_id,
+            captured_amount=captured_amount,
+            currency=currency,
+            provider=provider,
+            provider_order_id=provider_order_id,
+            gateway_response=gateway_response,
+            detected_via=detected_via,
+        )
+        if commit:
+            db.commit()
+            db.refresh(conflict)
+        return conflict
+    except Exception:
+        if commit:
+            db.rollback()
+        raise
 
 PAYMENT_SORT_COLUMNS = {
     "created_at": Payment.created_at,
@@ -87,6 +411,8 @@ def finalize_captured_payment(
     gateway_payment_id: str,
     gateway_payment: dict,
     gateway_response_payload: dict | None = None,
+    detected_via: str = "webhook",
+    allow_failed_recovery: bool = False,
 ) -> bool:
     """
     Canonical idempotent capture handler shared by:
@@ -116,22 +442,53 @@ def finalize_captured_payment(
         recalculate_order_payment_status(db, order)
         return False
 
-    if payment.status == "failed":
+    raw_amt = gateway_payment.get("amount")
+    conflict_amount = (
+        (Decimal(str(raw_amt)) / Decimal("100")).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        if raw_amt is not None
+        else Decimal(str(payment.amount)).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    )
+    conflict_currency = (
+        (gateway_payment.get("currency") or payment.currency or "INR").strip().upper()
+    )
+
+    if payment.status == "failed" and not allow_failed_recovery:
         raise PaymentCaptureConflictError(
             "Cannot capture payment in failed status; manual reconciliation required",
             payment_id=payment.id,
+            order_id=order.id,
             provider=payment.provider,
+            provider_order_id=payment.provider_order_id,
+            gateway_payment_id=gateway_payment_id,
+            captured_amount=conflict_amount,
+            currency=conflict_currency,
+            gateway_response=gateway_payment,
             previous_status=payment.status,
             gateway_status=gateway_payment.get("status") or "captured",
+            detected_via=detected_via,
         )
 
-    if payment.status not in {"pending", "initiated", "authorized"}:
+    if not allow_failed_recovery and payment.status not in {"pending", "initiated", "authorized"}:
         raise PaymentCaptureConflictError(
             f"Cannot capture payment with status {payment.status}",
             payment_id=payment.id,
+            order_id=order.id,
             provider=payment.provider,
+            provider_order_id=payment.provider_order_id,
+            gateway_payment_id=gateway_payment_id,
+            captured_amount=conflict_amount,
+            currency=conflict_currency,
+            gateway_response=gateway_payment,
             previous_status=payment.status,
             gateway_status=gateway_payment.get("status") or "captured",
+            detected_via=detected_via,
+        )
+
+    if allow_failed_recovery and payment.status != "failed":
+        raise RecoveryEligibilityError(
+            f"Failed recovery requires payment in 'failed' status, got '{payment.status}'"
         )
 
     if order.payment_status == "paid":
@@ -392,7 +749,7 @@ def _verify_payment_core(
             return db.get(Payment, payment_hint.id)
         raise ValueError("Another payment has already been captured")
 
-    if payment_hint.status not in {"initiated", "authorized"}:
+    if payment_hint.status not in {"initiated", "authorized", "failed"}:
         raise ValueError(
             f"Cannot verify payment with status {payment_hint.status}"
         )
@@ -465,32 +822,72 @@ def _verify_payment_core(
                 return payment
             raise ValueError("Another payment has already been captured")
 
-        if payment.status not in {"initiated", "authorized"}:
+        if payment.status not in {"initiated", "authorized", "failed"}:
             raise ValueError(
                 f"Cannot verify payment with status {payment.status}"
             )
 
-        if gateway_status == "authorized":
-            payment.status = "authorized"
-            payment.provider_payment_id = razorpay_payment_id
-            db.commit()
-            db.refresh(payment)
-            return payment
-
-        if gateway_status != "captured":
-            handle_failed_payment(
-                db,
-                order=order,
-                payment=payment,
-                failure_reason=(
-                    gateway_payment.get("error_description")
-                    or f"Gateway payment status: {gateway_status}"
-                ),
-                gateway_payment_id=razorpay_payment_id,
+        is_failed_capture_candidate = (
+            payment.status == "failed" and gateway_status == "captured"
+        )
+        if payment.status == "failed" and not is_failed_capture_candidate:
+            raise ValueError(
+                f"Cannot verify payment with status {payment.status}"
             )
-            db.commit()
-            db.refresh(payment)
-            return payment
+
+        if (
+            payment.provider_payment_id
+            and payment.provider_payment_id != razorpay_payment_id
+        ):
+            if not is_failed_capture_candidate:
+                raise ValueError("Razorpay payment ID mismatch")
+
+            other_owner = db.execute(
+                select(Payment.id)
+                .where(
+                    Payment.provider == payment.provider,
+                    Payment.provider_payment_id == razorpay_payment_id,
+                    Payment.id != payment.id,
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            if other_owner is not None:
+                raise ValueError("Razorpay payment ID mismatch")
+        elif is_failed_capture_candidate and not payment.provider_payment_id:
+            other_owner = db.execute(
+                select(Payment.id)
+                .where(
+                    Payment.provider == payment.provider,
+                    Payment.provider_payment_id == razorpay_payment_id,
+                    Payment.id != payment.id,
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            if other_owner is not None:
+                raise ValueError("Razorpay payment ID mismatch")
+
+        if not is_failed_capture_candidate:
+            if gateway_status == "authorized":
+                payment.status = "authorized"
+                payment.provider_payment_id = razorpay_payment_id
+                db.commit()
+                db.refresh(payment)
+                return payment
+
+            if gateway_status != "captured":
+                handle_failed_payment(
+                    db,
+                    order=order,
+                    payment=payment,
+                    failure_reason=(
+                        gateway_payment.get("error_description")
+                        or f"Gateway payment status: {gateway_status}"
+                    ),
+                    gateway_payment_id=razorpay_payment_id,
+                )
+                db.commit()
+                db.refresh(payment)
+                return payment
 
         newly_captured = finalize_captured_payment(
             db,
@@ -499,6 +896,7 @@ def _verify_payment_core(
             seller_orders=seller_orders,
             gateway_payment_id=razorpay_payment_id,
             gateway_payment=gateway_payment,
+            detected_via="verification",
         )
 
         captured_order_id = str(order.id)
@@ -519,6 +917,42 @@ def _verify_payment_core(
             )
 
         return payment
+
+    except PaymentCaptureConflictError as exc:
+        db.rollback()
+        try:
+            record_payment_capture_conflict(
+                db,
+                payment_id=exc.payment_id,
+                gateway_payment_id=exc.gateway_payment_id or "",
+                captured_amount=(
+                    exc.captured_amount
+                    if exc.captured_amount is not None
+                    else Decimal("0.00")
+                ),
+                currency=exc.currency or "",
+                provider=exc.provider,
+                provider_order_id=exc.provider_order_id,
+                gateway_response=exc.gateway_response,
+                detected_via=exc.detected_via,
+                commit=False,
+            )
+            create_reconciliation_log(
+                db=db,
+                entity_type="payment",
+                entity_id=exc.payment_id,
+                provider=exc.provider,
+                previous_status=exc.previous_status,
+                gateway_status=exc.gateway_status,
+                resulting_status=exc.previous_status,
+                result="mismatch",
+                error=str(exc),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        raise
 
     except Exception:
         db.rollback()
@@ -789,3 +1223,577 @@ def list_marketplace_order_payments(
         .scalars()
         .all()
     )
+
+
+def _validate_gateway_capture_for_recovery(
+    gateway_payment: dict | None,
+    *,
+    expected_gateway_payment_id: str,
+    expected_provider_order_id: str,
+    expected_amount: Decimal,
+    expected_currency: str,
+) -> dict | None:
+    """Validate live Razorpay capture payload outside locks before Option A recovery."""
+    if not isinstance(gateway_payment, dict):
+        raise GatewayPaymentNotCapturedError("Invalid gateway payment response")
+
+    gw_id = (gateway_payment.get("id") or "").strip()
+    if gw_id != expected_gateway_payment_id:
+        raise GatewayPaymentMismatchError(
+            f"Gateway payment ID mismatch: expected {expected_gateway_payment_id}, got {gw_id or None}"
+        )
+
+    gw_status = (gateway_payment.get("status") or "").strip().lower()
+    raw_refunded = gateway_payment.get("amount_refunded")
+    refunded_nonzero = False
+    if raw_refunded is not None:
+        if isinstance(raw_refunded, bool):
+            raise GatewayPaymentNotCapturedError("Invalid gateway amount_refunded value")
+        try:
+            refunded_nonzero = Decimal(str(raw_refunded)) != Decimal("0")
+        except Exception as exc:
+            raise GatewayPaymentNotCapturedError("Invalid gateway amount_refunded value") from exc
+
+    if (
+        gw_status == "refunded"
+        or refunded_nonzero
+        or gateway_payment.get("refund_status") is not None
+    ):
+        raise GatewayPaymentNotCapturedError(
+            "Gateway payment has already been refunded or partially refunded"
+        )
+
+    if gw_status != "captured" or gateway_payment.get("captured") is False:
+        raise GatewayPaymentNotCapturedError(
+            f"Gateway payment status is '{gw_status or None}', expected 'captured'"
+        )
+
+    gw_order_id = (gateway_payment.get("order_id") or "").strip()
+    if gw_order_id != expected_provider_order_id:
+        raise GatewayPaymentMismatchError(
+            "Gateway payment does not belong to expected Razorpay order"
+        )
+
+    raw_amount = gateway_payment.get("amount")
+    if raw_amount is None or isinstance(raw_amount, bool) or not isinstance(raw_amount, int):
+        raise GatewayPaymentMismatchError("Gateway payment amount invalid or missing")
+    expected_paise = int(
+        (expected_amount * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    if raw_amount != expected_paise:
+        raise GatewayPaymentMismatchError("Gateway payment amount mismatch")
+
+    gw_currency = (gateway_payment.get("currency") or "").strip().upper()
+    if gw_currency != expected_currency.upper():
+        raise GatewayPaymentMismatchError("Gateway payment currency mismatch")
+
+    return _sanitize_gateway_capture_payload(gateway_payment)
+
+
+def _build_recovery_result(
+    *,
+    result: str,
+    conflict: PaymentCaptureConflict,
+    payment: Payment,
+    order: Order,
+    reactivated_reservations: int,
+    ledger_entries_posted: int,
+    already_recovered: bool,
+) -> dict:
+    return {
+        "result": result,
+        "already_recovered": already_recovered,
+        "conflict_id": conflict.id,
+        "conflict_status": conflict.status,
+        "payment_id": payment.id,
+        "order_id": order.id,
+        "payment_status": payment.status,
+        "order_status": order.status,
+        "order_payment_status": order.payment_status,
+        "gateway_payment_id": payment.provider_payment_id or conflict.gateway_payment_id,
+        "resolved_by_user_id": conflict.resolved_by_user_id,
+        "resolved_at": conflict.resolved_at,
+        "resolution_notes": conflict.resolution_notes,
+        "reactivated_reservations": reactivated_reservations,
+        "ledger_entries_posted": ledger_entries_posted,
+    }
+
+
+def _load_locked_recovery_hierarchy(
+    db: Session,
+    *,
+    order_id: uuid.UUID,
+    payment_id: uuid.UUID,
+    conflict_id: uuid.UUID,
+) -> tuple[
+    Order,
+    list[SellerOrder],
+    list[Payment],
+    Payment,
+    list[PaymentCaptureConflict],
+    PaymentCaptureConflict,
+]:
+    """
+    Acquire row locks strictly in canonical Option A hierarchy prefix:
+      Order -> SellerOrder (id ASC) -> Payment (id ASC) -> PaymentCaptureConflict (id ASC)
+    using populate_existing=True to avoid stale ORM identity-map state.
+    """
+    order = db.execute(
+        select(Order)
+        .where(Order.id == order_id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if order is None:
+        raise InvalidRecoveryOrderStateError("Parent marketplace order not found")
+
+    seller_orders = (
+        db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+
+    order_payments = (
+        db.execute(
+            select(Payment)
+            .where(Payment.order_id == order.id)
+            .order_by(Payment.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    payment = next((p for p in order_payments if p.id == payment_id), None)
+    if payment is None:
+        raise RecoveryEligibilityError("Associated payment not found for order")
+
+    order_conflicts = (
+        db.execute(
+            select(PaymentCaptureConflict)
+            .where(PaymentCaptureConflict.order_id == order.id)
+            .order_by(PaymentCaptureConflict.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    conflict = next((c for c in order_conflicts if c.id == conflict_id), None)
+    if conflict is None or conflict.payment_id != payment.id:
+        raise CaptureConflictNotFoundError("Payment capture conflict not found for payment and order")
+
+    return order, seller_orders, order_payments, payment, order_conflicts, conflict
+
+
+def _build_idempotent_recovered_result(
+    *,
+    conflict: PaymentCaptureConflict,
+    payment: Payment,
+    order: Order,
+) -> dict:
+    if (
+        payment.status not in {"captured", "partially_refunded", "refunded"}
+        or order.payment_status != "paid"
+    ):
+        raise InvalidRecoveryOrderStateError(
+            "Conflict is marked recovered but payment/order state is inconsistent"
+        )
+    return _build_recovery_result(
+        result="already_recovered",
+        conflict=conflict,
+        payment=payment,
+        order=order,
+        reactivated_reservations=0,
+        ledger_entries_posted=0,
+        already_recovered=True,
+    )
+
+
+def recover_payment_capture_conflict(
+    db: Session,
+    *,
+    conflict_id: uuid.UUID,
+    actor_user: User | None,
+    resolution_notes: str | None = None,
+    expected_payment_id: uuid.UUID | None = None,
+    expected_order_id: uuid.UUID | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Safely execute Option A recovery for an orphaned capture conflict by verifying the
+    live gateway payment outside locks, acquiring canonical DB row locks, revalidating
+    all order/payment/reservation/inventory conditions, reactivating released
+    reservations, finalizing payment capture + commissions + fees + seller ledger entries,
+    and transitioning the conflict to 'recovered' atomically.
+    """
+    admin = _require_recovery_marketplace_admin(actor_user)
+
+    # ------------------------------------------------------------------
+    # Phase 1: Unlocked hint read (no FOR UPDATE) and close read snapshot
+    # ------------------------------------------------------------------
+    hint = db.execute(
+        select(
+            PaymentCaptureConflict.id.label("conflict_id"),
+            PaymentCaptureConflict.payment_id,
+            PaymentCaptureConflict.order_id,
+            PaymentCaptureConflict.provider.label("conflict_provider"),
+            PaymentCaptureConflict.provider_order_id.label("conflict_provider_order_id"),
+            PaymentCaptureConflict.gateway_payment_id,
+            PaymentCaptureConflict.captured_amount,
+            PaymentCaptureConflict.currency.label("conflict_currency"),
+            PaymentCaptureConflict.status.label("conflict_status"),
+            Payment.provider.label("payment_provider"),
+            Payment.provider_order_id.label("payment_provider_order_id"),
+            Payment.amount.label("payment_amount"),
+            Payment.currency.label("payment_currency"),
+            Order.total_amount.label("order_total_amount"),
+            Order.currency.label("order_currency"),
+        )
+        .join(Payment, Payment.id == PaymentCaptureConflict.payment_id)
+        .join(Order, Order.id == PaymentCaptureConflict.order_id)
+        .where(PaymentCaptureConflict.id == conflict_id)
+    ).one_or_none()
+    db.rollback()
+
+    if hint is None:
+        raise CaptureConflictNotFoundError("Payment capture conflict not found")
+
+    if expected_payment_id is not None and hint.payment_id != expected_payment_id:
+        raise RecoveryEligibilityError("Conflict does not belong to the requested payment")
+    if expected_order_id is not None and hint.order_id != expected_order_id:
+        raise RecoveryEligibilityError("Conflict does not belong to the requested order")
+
+    hint_order_id = hint.order_id
+    hint_payment_id = hint.payment_id
+
+    if hint.conflict_status == "recovered":
+        try:
+            order, _, _, payment, _, conflict = _load_locked_recovery_hierarchy(
+                db,
+                order_id=hint_order_id,
+                payment_id=hint_payment_id,
+                conflict_id=conflict_id,
+            )
+            if conflict.status == "recovered":
+                result = _build_idempotent_recovered_result(
+                    conflict=conflict, payment=payment, order=order
+                )
+                db.commit()
+                return result
+            if conflict.status != "open":
+                raise CaptureConflictAlreadyResolvedError(
+                    f"Capture conflict is already resolved with status '{conflict.status}'"
+                )
+            db.rollback()
+        except Exception:
+            db.rollback()
+            raise
+
+    if hint.conflict_status != "open":
+        raise CaptureConflictAlreadyResolvedError(
+            f"Capture conflict is already resolved with status '{hint.conflict_status}'"
+        )
+
+    if (
+        (hint.conflict_provider or "").strip().lower() != "razorpay"
+        or (hint.payment_provider or "").strip().lower() != "razorpay"
+    ):
+        raise GatewayPaymentMismatchError("Unsupported payment provider for conflict recovery")
+
+    gateway_payment_id = (hint.gateway_payment_id or "").strip()
+    if not gateway_payment_id:
+        raise GatewayPaymentMismatchError("Captured gateway payment ID is missing")
+
+    expected_provider_order_id = (hint.payment_provider_order_id or "").strip()
+    conflict_provider_order_id = (hint.conflict_provider_order_id or "").strip()
+    if not expected_provider_order_id:
+        raise GatewayPaymentMismatchError("Original provider order ID is missing")
+    if conflict_provider_order_id and conflict_provider_order_id != expected_provider_order_id:
+        raise GatewayPaymentMismatchError("Conflict provider order ID mismatch")
+
+    expected_amount = Decimal(str(hint.payment_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    conflict_amount = Decimal(str(hint.captured_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    order_total_amount = Decimal(str(hint.order_total_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    if (
+        conflict_amount <= Decimal("0.00")
+        or conflict_amount != expected_amount
+        or order_total_amount != expected_amount
+    ):
+        raise GatewayPaymentMismatchError("Conflict captured amount does not match expected payment amount")
+
+    expected_currency = (hint.payment_currency or "").strip().upper()
+    if (
+        not expected_currency
+        or (hint.conflict_currency or "").strip().upper() != expected_currency
+        or (hint.order_currency or "").strip().upper() != expected_currency
+    ):
+        raise GatewayPaymentMismatchError("Conflict currency mismatch")
+
+    # ------------------------------------------------------------------
+    # Phase 2: Fetch & verify live gateway capture OUTSIDE DB locks
+    # ------------------------------------------------------------------
+    gateway_payment = fetch_razorpay_payment(gateway_payment_id)
+    sanitized_gw = _validate_gateway_capture_for_recovery(
+        gateway_payment,
+        expected_gateway_payment_id=gateway_payment_id,
+        expected_provider_order_id=expected_provider_order_id,
+        expected_amount=expected_amount,
+        expected_currency=expected_currency,
+    )
+
+    # ------------------------------------------------------------------
+    # Phase 3: Reacquire canonical locks, revalidate, and recover atomically
+    # ------------------------------------------------------------------
+    try:
+        (
+            order,
+            seller_orders,
+            order_payments,
+            payment,
+            _,
+            conflict,
+        ) = _load_locked_recovery_hierarchy(
+            db,
+            order_id=hint_order_id,
+            payment_id=hint_payment_id,
+            conflict_id=conflict_id,
+        )
+
+        # Idempotent replay if a concurrent worker recovered this conflict during Phase 2
+        if conflict.status == "recovered":
+            result = _build_idempotent_recovered_result(
+                conflict=conflict, payment=payment, order=order
+            )
+            db.commit()
+            return result
+
+        if conflict.status != "open":
+            raise CaptureConflictAlreadyResolvedError(
+                f"Capture conflict is already resolved with status '{conflict.status}'"
+            )
+
+        # Revalidate gateway response against live locked Payment/Order/Conflict state
+        live_currency = (payment.currency or "").strip().upper()
+        live_amount = Decimal(str(payment.amount)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        live_order_total = Decimal(str(order.total_amount)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        live_provider_order_id = (payment.provider_order_id or "").strip()
+        if (
+            (conflict.gateway_payment_id or "").strip() != gateway_payment_id
+            or (conflict.provider or "").strip().lower() != "razorpay"
+            or (payment.provider or "").strip().lower() != "razorpay"
+            or not live_provider_order_id
+            or (
+                conflict.provider_order_id
+                and conflict.provider_order_id.strip() != live_provider_order_id
+            )
+        ):
+            raise GatewayPaymentMismatchError("Conflict provider identifiers do not match payment")
+
+        if (
+            Decimal(str(conflict.captured_amount)).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+            != live_amount
+            or live_order_total != live_amount
+            or live_amount <= Decimal("0.00")
+            or (conflict.currency or "").strip().upper() != live_currency
+            or (order.currency or "").strip().upper() != live_currency
+        ):
+            raise GatewayPaymentMismatchError("Payment amount or currency mismatch under lock")
+
+        _validate_gateway_capture_for_recovery(
+            gateway_payment,
+            expected_gateway_payment_id=gateway_payment_id,
+            expected_provider_order_id=live_provider_order_id,
+            expected_amount=live_amount,
+            expected_currency=live_currency,
+        )
+
+        # Validate Order & SellerOrders eligibility
+        if order.business_id is not None or not seller_orders:
+            raise InvalidRecoveryOrderStateError(
+                "Only marketplace orders are eligible for capture conflict recovery"
+            )
+        if order.payment_status != "unpaid":
+            raise InvalidRecoveryOrderStateError(
+                f"Order is already in payment status '{order.payment_status}'"
+            )
+        if order.status != "pending":
+            raise InvalidRecoveryOrderStateError(
+                f"Order has progressed to status '{order.status}' and cannot be recovered"
+            )
+        if order.refund_status != "none":
+            raise InvalidRecoveryOrderStateError(
+                f"Order refund status '{order.refund_status}' blocks recovery"
+            )
+        for so in seller_orders:
+            if so.status != "pending":
+                raise InvalidRecoveryOrderStateError(
+                    f"SellerOrder {so.seller_order_number} has progressed to '{so.status}'"
+                )
+            if so.refund_status != "none":
+                raise InvalidRecoveryOrderStateError(
+                    f"SellerOrder {so.seller_order_number} has refund status '{so.refund_status}'"
+                )
+            if (so.currency or "").strip().upper() != live_currency:
+                raise GatewayPaymentMismatchError(
+                    f"SellerOrder {so.seller_order_number} currency mismatch"
+                )
+
+        # Validate competing Payment attempts on this Order
+        for other_pay in order_payments:
+            if other_pay.id == payment.id:
+                continue
+            if other_pay.status in {"captured", "partially_refunded", "refunded"}:
+                raise CompetingPaymentError(
+                    "Another payment on this order has already been captured or refunded"
+                )
+            if other_pay.status in {"pending", "initiated", "authorized"}:
+                raise CompetingPaymentError(
+                    f"An active competing payment attempt ({other_pay.status}) exists on this order"
+                )
+
+        if payment.status in {"captured", "partially_refunded", "refunded"}:
+            raise InvalidRecoveryOrderStateError(
+                f"Original payment is already '{payment.status}'"
+            )
+        if payment.status != "failed":
+            raise RecoveryEligibilityError(
+                f"Original payment must be 'failed' for recovery, got '{payment.status}'"
+            )
+
+        # Reject if the captured gateway payment ID is already assigned to another local Payment
+        other_owner = db.execute(
+            select(Payment.id)
+            .where(
+                Payment.provider == payment.provider,
+                Payment.provider_payment_id == gateway_payment_id,
+                Payment.id != payment.id,
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if other_owner is not None:
+            raise DuplicateGatewayPaymentOwnershipError(
+                "Captured gateway payment ID is already associated with another payment"
+            )
+
+        # Reject if unsafe Refund or capture ledger entries already exist
+        unsafe_refund = db.execute(
+            select(Refund.id)
+            .where(
+                Refund.order_id == order.id,
+                Refund.status.in_(("pending", "processing", "processed")),
+            )
+            .where(
+                (Refund.is_orphaned_capture_refund.is_(False))
+                | (Refund.id == conflict.recovery_refund_id)
+                | (Refund.provider_payment_id == gateway_payment_id)
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if unsafe_refund is not None:
+            raise InvalidRecoveryOrderStateError(
+                "An existing refund makes recovering this capture conflict unsafe"
+            )
+
+        existing_capture_entry = db.execute(
+            select(SellerLedgerEntry.id)
+            .where(
+                SellerLedgerEntry.seller_order_id.in_([so.id for so in seller_orders]),
+                SellerLedgerEntry.entry_type.in_(
+                    (
+                        "gross_earning",
+                        "shipping_earning",
+                        "marketplace_commission",
+                        "gateway_fee",
+                    )
+                ),
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if existing_capture_entry is not None:
+            raise InvalidRecoveryOrderStateError(
+                "Existing seller capture ledger entries block conflict recovery"
+            )
+
+        # Lock Inventory (variant_id ASC) -> InventoryReservation (id ASC) & re-reserve
+        reactivated_count = revalidate_and_reactivate_reservations_for_recovery(
+            db,
+            marketplace_order_id=order.id,
+            now=now,
+            reservation_error_cls=ReservationRecoveryError,
+            insufficient_inventory_error_cls=InsufficientRecoveryInventoryError,
+        )
+
+        # Atomically finalize capture, order payment status, fees, commissions & ledger entries
+        finalize_captured_payment(
+            db,
+            order=order,
+            payment=payment,
+            seller_orders=seller_orders,
+            gateway_payment_id=gateway_payment_id,
+            gateway_payment=gateway_payment,
+            gateway_response_payload=sanitized_gw,
+            detected_via="recovery",
+            allow_failed_recovery=True,
+        )
+        recalculate_marketplace_order_status(db, order, seller_orders)
+
+        recovery_ts = now or datetime.now(timezone.utc)
+        clean_notes = (resolution_notes or "").strip() or (
+            f"Recovered orphaned capture via gateway payment {gateway_payment_id}"
+        )
+        conflict.status = "recovered"
+        conflict.resolved_by_user_id = admin.id
+        conflict.resolved_at = recovery_ts
+        conflict.resolution_notes = clean_notes
+        conflict.gateway_response = sanitized_gw
+
+        create_reconciliation_log(
+            db=db,
+            entity_type="payment",
+            entity_id=payment.id,
+            provider=payment.provider,
+            previous_status="failed",
+            gateway_status="captured",
+            resulting_status=payment.status,
+            result="reconciled",
+            error=None,
+        )
+
+        db.flush()
+        ledger_posted = db.execute(
+            select(func.count(SellerLedgerEntry.id)).where(
+                SellerLedgerEntry.payment_id == payment.id
+            )
+        ).scalar_one()
+
+        result = _build_recovery_result(
+            result="recovered",
+            conflict=conflict,
+            payment=payment,
+            order=order,
+            reactivated_reservations=reactivated_count,
+            ledger_entries_posted=int(ledger_posted),
+            already_recovered=False,
+        )
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise

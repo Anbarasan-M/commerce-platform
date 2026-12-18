@@ -817,7 +817,7 @@ def test_postgres_runtime_constraints_updates_and_server_defaults(
                 conn.execute(
                     text(
                         "UPDATE payment_capture_conflicts SET status = 'refunded', "
-                        "recovery_refund_id = :ref_id WHERE id = :cid"
+                        "recovery_refund_id = :ref_id, resolved_at = NOW() WHERE id = :cid"
                     ),
                     {"ref_id": valid_orphan_id, "cid": conflict_id},
                 )

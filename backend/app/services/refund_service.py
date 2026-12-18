@@ -14,6 +14,7 @@ from app.core.metrics import refunds_processed_total
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.payment import Payment
+from app.models.payment_capture_conflict import PaymentCaptureConflict
 from app.models.refund import Refund
 from app.models.returns import Return, ReturnItem
 from app.models.seller_order import SellerOrder
@@ -88,7 +89,35 @@ def _require_marketplace_admin(actor_user: User | None) -> User:
     return actor_user
 
 
-def _lock_refund_hierarchy(
+def resolve_refund_gateway_payment_id(
+    *,
+    payment: Payment,
+    refund: Refund,
+) -> str:
+    """
+    Resolve the gateway payment ID for refund validation, submission, and reconciliation.
+
+    Orphaned capture refunds use refund.provider_payment_id or fall back to
+    payment.provider_payment_id (rejecting if both are missing), whereas ordinary
+    refunds keep strict Payment.provider_payment_id validation.
+    """
+    if refund.is_orphaned_capture_refund:
+        resolved = (refund.provider_payment_id or payment.provider_payment_id or "").strip()
+        if not resolved:
+            raise ValueError("Gateway payment ID is missing")
+        return resolved
+
+    if not payment.provider_payment_id:
+        raise ValueError("Gateway payment ID is missing")
+    if (
+        refund.provider_payment_id
+        and refund.provider_payment_id != payment.provider_payment_id
+    ):
+        raise ValueError("Gateway payment does not match internal payment")
+    return payment.provider_payment_id
+
+
+def _lock_refund_hierarchy_with_conflicts(
     db: Session,
     *,
     order_id: uuid.UUID,
@@ -96,10 +125,20 @@ def _lock_refund_hierarchy(
     payment_id: uuid.UUID | None = None,
     refund_id: uuid.UUID | None = None,
     business_id: uuid.UUID | None = None,
-) -> tuple[Order | None, list[SellerOrder], Return | None, Payment | None, Refund | None]:
+    lock_capture_conflicts: bool = False,
+    conflict_id: uuid.UUID | None = None,
+) -> tuple[
+    Order | None,
+    list[SellerOrder],
+    Return | None,
+    Payment | None,
+    list[PaymentCaptureConflict],
+    Refund | None,
+]:
     """
     Acquire row locks strictly in canonical hierarchy order with fresh DB reads:
-      Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC) -> Refund (id ASC).
+      Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC)
+      -> PaymentCaptureConflict (id ASC) -> Refund (id ASC).
     """
     order_stmt = select(Order).where(Order.id == order_id)
     if business_id is not None:
@@ -108,7 +147,7 @@ def _lock_refund_hierarchy(
         order_stmt.execution_options(populate_existing=True).with_for_update()
     ).scalar_one_or_none()
     if order is None:
-        return None, [], None, None, None
+        return None, [], None, None, [], None
 
     seller_orders = (
         db.execute(
@@ -150,6 +189,24 @@ def _lock_refund_hierarchy(
             .with_for_update()
         ).scalar_one_or_none()
 
+    locked_conflicts: list[PaymentCaptureConflict] = []
+    if (lock_capture_conflicts or conflict_id is not None) and locked_payment is not None:
+        conf_stmt = select(PaymentCaptureConflict).where(
+            PaymentCaptureConflict.payment_id == locked_payment.id,
+            PaymentCaptureConflict.order_id == order.id,
+        )
+        if conflict_id is not None:
+            conf_stmt = conf_stmt.where(PaymentCaptureConflict.id == conflict_id)
+        locked_conflicts = (
+            db.execute(
+                conf_stmt.order_by(PaymentCaptureConflict.id.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+
     locked_refund = None
     if refund_id is not None:
         ref_stmt = select(Refund).where(
@@ -164,6 +221,40 @@ def _lock_refund_hierarchy(
             .with_for_update()
         ).scalar_one_or_none()
 
+    return (
+        order,
+        seller_orders,
+        locked_return,
+        locked_payment,
+        locked_conflicts,
+        locked_refund,
+    )
+
+
+def _lock_refund_hierarchy(
+    db: Session,
+    *,
+    order_id: uuid.UUID,
+    return_id: uuid.UUID | None = None,
+    payment_id: uuid.UUID | None = None,
+    refund_id: uuid.UUID | None = None,
+    business_id: uuid.UUID | None = None,
+) -> tuple[Order | None, list[SellerOrder], Return | None, Payment | None, Refund | None]:
+    """
+    Acquire row locks strictly in canonical hierarchy order with fresh DB reads:
+      Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC) -> Refund (id ASC).
+    """
+    order, seller_orders, locked_return, locked_payment, _, locked_refund = (
+        _lock_refund_hierarchy_with_conflicts(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            business_id=business_id,
+            lock_capture_conflicts=False,
+        )
+    )
     return order, seller_orders, locked_return, locked_payment, locked_refund
 
 
@@ -186,7 +277,16 @@ def _validate_refund_gateway_payload(
         raise ValueError("Refund ID mismatch")
 
     gateway_payment_id = gateway_payload.get("payment_id")
-    if (
+    if refund.is_orphaned_capture_refund:
+        expected_gateway_payment_id = resolve_refund_gateway_payment_id(
+            payment=payment, refund=refund
+        )
+        if (
+            gateway_payment_id is not None
+            and gateway_payment_id != expected_gateway_payment_id
+        ):
+            raise ValueError("Gateway payment does not match internal payment")
+    elif (
         gateway_payment_id is not None
         and payment.provider_payment_id is not None
         and gateway_payment_id != payment.provider_payment_id
@@ -244,6 +344,33 @@ def _recalculate_after_refund_change(
     recalc_fn(db, order)
 
 
+def _validate_locked_conflict_associations(
+    *,
+    order: Order,
+    payment: Payment,
+    refund: Refund,
+    capture_conflicts: list[PaymentCaptureConflict] | None,
+) -> None:
+    if not capture_conflicts:
+        return
+    expected_pid = (
+        resolve_refund_gateway_payment_id(payment=payment, refund=refund)
+        if refund.is_orphaned_capture_refund
+        else None
+    )
+    for conflict in capture_conflicts:
+        if conflict.payment_id != payment.id or conflict.order_id != order.id:
+            raise ValueError("Payment capture conflict does not match refund payment")
+        if (
+            conflict.recovery_refund_id == refund.id
+            and expected_pid is not None
+            and conflict.gateway_payment_id != expected_pid
+        ):
+            raise ValueError(
+                "Payment capture conflict gateway payment ID does not match orphaned refund"
+            )
+
+
 def finalize_processed_refund(
     db: Session,
     *,
@@ -253,6 +380,7 @@ def finalize_processed_refund(
     refund: Refund,
     gateway_payload: dict | None = None,
     order_payment_recalculator: Callable | None = None,
+    capture_conflicts: list[PaymentCaptureConflict] | None = None,
 ) -> bool:
     """
     Canonical idempotent convergence handler for a processed refund, shared across:
@@ -261,13 +389,21 @@ def finalize_processed_refund(
       - Refund reconciliation
 
     Precondition: caller holds FOR UPDATE locks in canonical order:
-      Order -> SellerOrder (id ASC) -> Return (id ASC, if present) -> Payment (id ASC) -> Refund (id ASC).
+      Order -> SellerOrder (id ASC) -> Return (id ASC, if present) -> Payment (id ASC)
+      -> PaymentCaptureConflict (id ASC, when applicable) -> Refund (id ASC).
 
     Returns True if this call transitioned the refund into 'processed'; False on idempotent replay.
     Does not commit or rollback.
     """
     if payment.order_id != order.id or refund.order_id != order.id or refund.payment_id != payment.id:
         raise ValueError("Refund, payment, and order associations do not match")
+
+    _validate_locked_conflict_associations(
+        order=order,
+        payment=payment,
+        refund=refund,
+        capture_conflicts=capture_conflicts,
+    )
 
     seller_order: SellerOrder | None = None
     if refund.seller_order_id is not None:
@@ -333,6 +469,7 @@ def handle_failed_refund(
     refund: Refund,
     gateway_payload: dict | None = None,
     order_payment_recalculator: Callable | None = None,
+    capture_conflicts: list[PaymentCaptureConflict] | None = None,
 ) -> bool:
     """
     Canonical idempotent handler for a definitively failed gateway refund.
@@ -342,6 +479,13 @@ def handle_failed_refund(
     """
     if payment.order_id != order.id or refund.order_id != order.id or refund.payment_id != payment.id:
         raise ValueError("Refund, payment, and order associations do not match")
+
+    _validate_locked_conflict_associations(
+        order=order,
+        payment=payment,
+        refund=refund,
+        capture_conflicts=capture_conflicts,
+    )
 
     normalized_response = _validate_refund_gateway_payload(
         payment=payment,
@@ -519,6 +663,7 @@ def _dispatch_razorpay_refund_and_converge(
     speed_requested: str,
     require_marketplace: bool,
     preserve_processing_on_timeout: bool,
+    lock_capture_conflicts: bool = False,
 ) -> Refund:
     """
     Execute Razorpay refund creation strictly OUTSIDE database locks/transactions,
@@ -543,13 +688,16 @@ def _dispatch_razorpay_refund_and_converge(
             raise
         # Definitive provider 400 rejection before refund creation: mark failed cleanly.
         try:
-            order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-                db,
-                order_id=order_id,
-                return_id=return_id,
-                payment_id=payment_id,
-                refund_id=refund_id,
-                business_id=business_id,
+            order, seller_orders, _, payment, locked_conflicts, refund = (
+                _lock_refund_hierarchy_with_conflicts(
+                    db,
+                    order_id=order_id,
+                    return_id=return_id,
+                    payment_id=payment_id,
+                    refund_id=refund_id,
+                    business_id=business_id,
+                    lock_capture_conflicts=lock_capture_conflicts,
+                )
             )
             if order and payment and refund and refund.status == "processing":
                 refund.gateway_response = {"error": str(exc)}
@@ -560,6 +708,7 @@ def _dispatch_razorpay_refund_and_converge(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
                 db.commit()
                 db.refresh(refund)
@@ -572,6 +721,7 @@ def _dispatch_razorpay_refund_and_converge(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
                 db.commit()
                 db.refresh(refund)
@@ -625,13 +775,16 @@ def _dispatch_razorpay_refund_and_converge(
         raise ValueError("Gateway refund currency mismatch")
 
     try:
-        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-            db,
-            order_id=order_id,
-            return_id=return_id,
-            payment_id=payment_id,
-            refund_id=refund_id,
-            business_id=business_id,
+        order, seller_orders, _, payment, locked_conflicts, refund = (
+            _lock_refund_hierarchy_with_conflicts(
+                db,
+                order_id=order_id,
+                return_id=return_id,
+                payment_id=payment_id,
+                refund_id=refund_id,
+                business_id=business_id,
+                lock_capture_conflicts=lock_capture_conflicts,
+            )
         )
 
         if not order:
@@ -660,6 +813,7 @@ def _dispatch_razorpay_refund_and_converge(
                 payment=payment,
                 refund=refund,
                 gateway_payload=None,
+                capture_conflicts=locked_conflicts,
             )
         elif refund.status == "failed":
             handle_failed_refund(
@@ -669,6 +823,7 @@ def _dispatch_razorpay_refund_and_converge(
                 payment=payment,
                 refund=refund,
                 gateway_payload=None,
+                capture_conflicts=locked_conflicts,
             )
         elif gateway_status == "processed":
             finalize_processed_refund(
@@ -678,6 +833,7 @@ def _dispatch_razorpay_refund_and_converge(
                 payment=payment,
                 refund=refund,
                 gateway_payload=gateway_response,
+                capture_conflicts=locked_conflicts,
             )
         elif gateway_status == "failed":
             handle_failed_refund(
@@ -687,6 +843,7 @@ def _dispatch_razorpay_refund_and_converge(
                 payment=payment,
                 refund=refund,
                 gateway_payload=gateway_response,
+                capture_conflicts=locked_conflicts,
             )
         else:
             refund.status = (
@@ -771,13 +928,16 @@ def _submit_refund_core(
     #    strictly from 'pending' before any external gateway call.
     # --------------------------------------------------
     try:
-        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-            db,
-            order_id=order_id,
-            return_id=return_id,
-            payment_id=payment_id,
-            refund_id=refund_id,
-            business_id=business_id,
+        order, seller_orders, _, payment, _, refund = (
+            _lock_refund_hierarchy_with_conflicts(
+                db,
+                order_id=order_id,
+                return_id=return_id,
+                payment_id=payment_id,
+                refund_id=refund_id,
+                business_id=business_id,
+                lock_capture_conflicts=bool(refund_hint.is_orphaned_capture_refund),
+            )
         )
 
         if not order:
@@ -802,12 +962,11 @@ def _submit_refund_core(
                 "Refund already has a gateway refund ID; synchronize or reconcile instead"
             )
 
-        if not payment.provider_payment_id:
-            raise ValueError("Gateway payment ID is missing")
+        gateway_payment_id = resolve_refund_gateway_payment_id(
+            payment=payment, refund=refund
+        )
 
         refund.status = "processing"
-
-        gateway_payment_id = payment.provider_payment_id
         expected_currency = payment.currency
         amount_in_paise = int(
             (Decimal(str(refund.amount)) * Decimal("100")).quantize(
@@ -816,6 +975,7 @@ def _submit_refund_core(
         )
         refund_number = refund.refund_number
         refund_speed = refund.speed_requested
+        lock_conflicts = bool(refund.is_orphaned_capture_refund)
 
         db.commit()
 
@@ -837,6 +997,7 @@ def _submit_refund_core(
         speed_requested=refund_speed,
         require_marketplace=require_marketplace,
         preserve_processing_on_timeout=preserve_processing_on_timeout,
+        lock_capture_conflicts=lock_conflicts,
     )
 
 
@@ -892,13 +1053,16 @@ def _sync_missing_marketplace_refund_id(
             raise ValueError("Unknown refund status from gateway")
 
     try:
-        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-            db,
-            order_id=order_id,
-            return_id=return_id,
-            payment_id=payment_id,
-            refund_id=refund_id,
-            business_id=None,
+        order, seller_orders, _, payment, locked_conflicts, refund = (
+            _lock_refund_hierarchy_with_conflicts(
+                db,
+                order_id=order_id,
+                return_id=return_id,
+                payment_id=payment_id,
+                refund_id=refund_id,
+                business_id=None,
+                lock_capture_conflicts=True,
+            )
         )
 
         if not order:
@@ -921,6 +1085,7 @@ def _sync_missing_marketplace_refund_id(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
             elif refund.status == "failed":
                 handle_failed_refund(
@@ -930,6 +1095,7 @@ def _sync_missing_marketplace_refund_id(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
             db.commit()
             db.refresh(refund)
@@ -937,7 +1103,10 @@ def _sync_missing_marketplace_refund_id(
 
         if (matched.get("receipt") or "").strip().upper() != refund.refund_number.strip().upper():
             raise ValueError("Gateway refund receipt mismatch")
-        if matched.get("payment_id") != payment.provider_payment_id:
+        expected_gateway_payment_id = resolve_refund_gateway_payment_id(
+            payment=payment, refund=refund
+        )
+        if matched.get("payment_id") != expected_gateway_payment_id:
             raise ValueError("Gateway payment does not match internal payment")
         expected_paise = int(
             (Decimal(str(refund.amount)) * Decimal("100")).quantize(
@@ -1079,13 +1248,16 @@ def _sync_refund_status_core(
         # --------------------------------------------------
         # 3. Acquire canonical locks and revalidate live DB state.
         # --------------------------------------------------
-        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-            db,
-            order_id=order_id,
-            return_id=return_id,
-            payment_id=payment_id,
-            refund_id=refund_id,
-            business_id=business_id,
+        order, seller_orders, _, payment, locked_conflicts, refund = (
+            _lock_refund_hierarchy_with_conflicts(
+                db,
+                order_id=order_id,
+                return_id=return_id,
+                payment_id=payment_id,
+                refund_id=refund_id,
+                business_id=business_id,
+                lock_capture_conflicts=bool(refund_hint.is_orphaned_capture_refund),
+            )
         )
 
         if not order:
@@ -1103,7 +1275,10 @@ def _sync_refund_status_core(
         if payment.order_id != order.id:
             raise ValueError("Payment order mismatch")
 
-        if gateway_response.get("payment_id") != payment.provider_payment_id:
+        expected_gateway_payment_id = resolve_refund_gateway_payment_id(
+            payment=payment, refund=refund
+        )
+        if gateway_response.get("payment_id") != expected_gateway_payment_id:
             raise ValueError("Gateway payment does not match internal payment")
 
         if int(gateway_response.get("amount", -1)) != int(
@@ -1129,6 +1304,7 @@ def _sync_refund_status_core(
                 payment=payment,
                 refund=refund,
                 gateway_payload=gateway_response,
+                capture_conflicts=locked_conflicts,
             )
         elif gateway_status == "failed":
             handle_failed_refund(
@@ -1138,6 +1314,7 @@ def _sync_refund_status_core(
                 payment=payment,
                 refund=refund,
                 gateway_payload=gateway_response,
+                capture_conflicts=locked_conflicts,
             )
         else:
             refund.status = (

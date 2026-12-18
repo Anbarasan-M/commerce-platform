@@ -1,7 +1,7 @@
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
@@ -12,6 +12,7 @@ from app.schemas.payment import (
     PaymentVerificationRequest,
 )
 from app.services.payment_service import (
+    PaymentCaptureConflictError,
     initiate_payment,
     create_razorpay_order,
     verify_payment,
@@ -147,6 +148,11 @@ def verify_payment_endpoint(
             "status": payment.status,
         }
 
+    except PaymentCaptureConflictError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=400,

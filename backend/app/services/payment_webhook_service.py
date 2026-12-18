@@ -26,9 +26,10 @@ from app.services.payment_service import (
     handle_failed_payment,
 )
 from app.services.refund_service import (
-    _lock_refund_hierarchy,
+    _lock_refund_hierarchy_with_conflicts,
     finalize_processed_refund,
     handle_failed_refund,
+    resolve_refund_gateway_payment_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -198,13 +199,7 @@ def process_razorpay_webhook_event(
     if not payment:
         raise ValueError("Payment record not found")
 
-    if (
-        payment.provider_payment_id
-        and payment.provider_payment_id != gateway_payment_id
-    ):
-        raise ValueError("Razorpay payment ID mismatch")
-
-    # Verify amount and currency against our internal record.
+    # Verify amount and currency against our internal record before inspecting capture/failure paths.
     expected_amount = int(payment.amount * 100)
 
     if int(payment_entity.get("amount", -1)) != expected_amount:
@@ -214,6 +209,31 @@ def process_razorpay_webhook_event(
         raise ValueError("Payment currency mismatch")
 
     gateway_status = payment_entity.get("status")
+
+    # Preserve ordinary provider_payment_id mismatch protection, EXCEPT when a locally failed
+    # payment receives a genuine payment.captured for a sibling Razorpay attempt on the same order.
+    if (
+        payment.provider_payment_id
+        and payment.provider_payment_id != gateway_payment_id
+    ):
+        if not (
+            event_type == "payment.captured"
+            and gateway_status == "captured"
+            and payment.status == "failed"
+        ):
+            raise ValueError("Razorpay payment ID mismatch")
+
+        other_owner = db.execute(
+            select(Payment.id)
+            .where(
+                Payment.provider == payment.provider,
+                Payment.provider_payment_id == gateway_payment_id,
+                Payment.id != payment.id,
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if other_owner is not None:
+            raise ValueError("Razorpay payment ID mismatch")
 
     if event_type == "payment.authorized" and gateway_status != "authorized":
         raise ValueError("Payment authorized event has invalid gateway status")
@@ -339,6 +359,7 @@ def process_refund_webhook(
             Refund.id,
             Refund.payment_id,
             Refund.return_id,
+            Refund.is_orphaned_capture_refund,
             Payment.order_id,
         )
         .join(Payment, Payment.id == Refund.payment_id)
@@ -361,6 +382,7 @@ def process_refund_webhook(
                     Refund.id,
                     Refund.payment_id,
                     Refund.return_id,
+                    Refund.is_orphaned_capture_refund,
                     Payment.order_id,
                 )
                 .join(Payment, Payment.id == Refund.payment_id)
@@ -373,13 +395,17 @@ def process_refund_webhook(
     if refund_hint is None:
         raise ValueError("Refund record not found")
 
-    # Acquire canonical locks: Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC) -> Refund (id ASC)
-    order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-        db,
-        order_id=refund_hint.order_id,
-        return_id=refund_hint.return_id,
-        payment_id=refund_hint.payment_id,
-        refund_id=refund_hint.id,
+    # Acquire canonical locks: Order -> SellerOrder (id ASC) -> Return (id ASC)
+    # -> Payment (id ASC) -> PaymentCaptureConflict (id ASC) -> Refund (id ASC)
+    order, seller_orders, _, payment, locked_conflicts, refund = (
+        _lock_refund_hierarchy_with_conflicts(
+            db,
+            order_id=refund_hint.order_id,
+            return_id=refund_hint.return_id,
+            payment_id=refund_hint.payment_id,
+            refund_id=refund_hint.id,
+            lock_capture_conflicts=bool(refund_hint.is_orphaned_capture_refund),
+        )
     )
 
     if order is None:
@@ -392,7 +418,10 @@ def process_refund_webhook(
         raise ValueError("Refund record not found")
 
     # Validate the gateway data against live locked database records.
-    if payment.provider_payment_id != gateway_payment_id:
+    expected_gateway_payment_id = resolve_refund_gateway_payment_id(
+        payment=payment, refund=refund
+    )
+    if expected_gateway_payment_id != gateway_payment_id:
         raise ValueError("Refund payment ID mismatch")
 
     if refund_amount != Decimal(str(refund.amount)):
@@ -429,6 +458,7 @@ def process_refund_webhook(
                 refund=refund,
                 gateway_payload=None,
                 order_payment_recalculator=recalculate_order_payment_status,
+                capture_conflicts=locked_conflicts,
             )
         else:
             handle_failed_refund(
@@ -439,6 +469,7 @@ def process_refund_webhook(
                 refund=refund,
                 gateway_payload=None,
                 order_payment_recalculator=recalculate_order_payment_status,
+                capture_conflicts=locked_conflicts,
             )
 
         return {
@@ -476,6 +507,7 @@ def process_refund_webhook(
             refund=refund,
             gateway_payload=refund_entity,
             order_payment_recalculator=recalculate_order_payment_status,
+            capture_conflicts=locked_conflicts,
         )
 
     elif event_type == "refund.failed":
@@ -491,6 +523,7 @@ def process_refund_webhook(
             refund=refund,
             gateway_payload=refund_entity,
             order_payment_recalculator=recalculate_order_payment_status,
+            capture_conflicts=locked_conflicts,
         )
 
     return {

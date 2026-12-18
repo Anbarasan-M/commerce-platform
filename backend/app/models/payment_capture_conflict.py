@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    JSON,
     Numeric,
     String,
     Text,
@@ -38,10 +39,25 @@ class PaymentCaptureConflict(Base):
             "status IN ('open', 'recovered', 'refunded')",
             name="ck_capture_conflict_status_valid",
         ),
+        CheckConstraint(
+            "detected_via IN ('webhook', 'reconciliation', 'verification')",
+            name="ck_capture_conflict_detected_via_valid",
+        ),
+        CheckConstraint(
+            "status NOT IN ('open', 'recovered', 'refunded') "
+            "OR (status = 'open' AND resolved_at IS NULL) "
+            "OR (status = 'recovered' AND resolved_at IS NOT NULL AND recovery_refund_id IS NULL) "
+            "OR (status = 'refunded' AND resolved_at IS NOT NULL AND recovery_refund_id IS NOT NULL)",
+            name="ck_capture_conflict_resolution_invariant",
+        ),
         UniqueConstraint(
             "payment_id",
             "gateway_payment_id",
             name="uq_capture_conflict_payment_gateway_pid",
+        ),
+        UniqueConstraint(
+            "recovery_refund_id",
+            name="uq_capture_conflicts_recovery_refund_id",
         ),
         Index(
             "ix_capture_conflicts_status_created",
@@ -103,6 +119,18 @@ class PaymentCaptureConflict(Base):
         nullable=False,
         default="INR",
         server_default="INR",
+    )
+
+    detected_via: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="webhook",
+        server_default="webhook",
+    )
+
+    gateway_response: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
     )
 
     status: Mapped[str] = mapped_column(

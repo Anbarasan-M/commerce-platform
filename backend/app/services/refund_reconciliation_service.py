@@ -13,9 +13,10 @@ from app.services.payment_gateway import (
 )
 from app.services.reconciliation_log_service import create_reconciliation_log
 from app.services.refund_service import (
-    _lock_refund_hierarchy,
+    _lock_refund_hierarchy_with_conflicts,
     finalize_processed_refund,
     handle_failed_refund,
+    resolve_refund_gateway_payment_id,
 )
 
 
@@ -28,6 +29,7 @@ def _reconcile_missing_provider_refund_id(
     return_id,
     hint_provider_payment_id: str | None,
     hint_refund_number: str,
+    lock_capture_conflicts: bool = False,
 ) -> dict:
     """
     Recover a marketplace Refund in 'processing' status whose provider_refund_id is NULL
@@ -50,12 +52,13 @@ def _reconcile_missing_provider_refund_id(
         )
     except ValueError as exc:
         # Multiple matches sharing receipt: lock canonically, record mismatch, require manual resolution.
-        order, _, _, _, refund = _lock_refund_hierarchy(
+        order, _, _, _, _, refund = _lock_refund_hierarchy_with_conflicts(
             db,
             order_id=order_id,
             return_id=return_id,
             payment_id=payment_id,
             refund_id=refund_id,
+            lock_capture_conflicts=lock_capture_conflicts,
         )
         if order is None or refund is None:
             raise ValueError("Refund not found")
@@ -91,12 +94,15 @@ def _reconcile_missing_provider_refund_id(
             raise ValueError("Unknown refund status from gateway")
 
     # Phase 3: Reacquire canonical locks with populate_existing=True & revalidate live DB state.
-    order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-        db,
-        order_id=order_id,
-        return_id=return_id,
-        payment_id=payment_id,
-        refund_id=refund_id,
+    order, seller_orders, _, payment, locked_conflicts, refund = (
+        _lock_refund_hierarchy_with_conflicts(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            lock_capture_conflicts=lock_capture_conflicts,
+        )
     )
     if order is None:
         raise ValueError("Associated order not found")
@@ -117,6 +123,7 @@ def _reconcile_missing_provider_refund_id(
                 payment=payment,
                 refund=refund,
                 gateway_payload=None,
+                capture_conflicts=locked_conflicts,
             )
             create_reconciliation_log(
                 db=db,
@@ -142,6 +149,7 @@ def _reconcile_missing_provider_refund_id(
                 payment=payment,
                 refund=refund,
                 gateway_payload=None,
+                capture_conflicts=locked_conflicts,
             )
             create_reconciliation_log(
                 db=db,
@@ -180,7 +188,10 @@ def _reconcile_missing_provider_refund_id(
     # Matched one provider refund: strictly revalidate payment, amount, currency, and receipt.
     if (matched.get("receipt") or "").strip().upper() != refund.refund_number.strip().upper():
         raise ValueError("Gateway refund receipt mismatch")
-    if matched.get("payment_id") != payment.provider_payment_id:
+    expected_gateway_payment_id = resolve_refund_gateway_payment_id(
+        payment=payment, refund=refund
+    )
+    if matched.get("payment_id") != expected_gateway_payment_id:
         raise ValueError("Gateway payment does not match internal payment")
 
     expected_paise = int(
@@ -209,6 +220,7 @@ def _reconcile_missing_provider_refund_id(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
             else:
                 handle_failed_refund(
@@ -218,6 +230,7 @@ def _reconcile_missing_provider_refund_id(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
             create_reconciliation_log(
                 db=db,
@@ -287,6 +300,7 @@ def _reconcile_missing_provider_refund_id(
             payment=payment,
             refund=refund,
             gateway_payload=matched,
+            capture_conflicts=locked_conflicts,
         )
     else:
         handle_failed_refund(
@@ -296,6 +310,7 @@ def _reconcile_missing_provider_refund_id(
             payment=payment,
             refund=refund,
             gateway_payload=matched,
+            capture_conflicts=locked_conflicts,
         )
 
     create_reconciliation_log(
@@ -347,6 +362,7 @@ def reconcile_refund(
             Refund.status,
             Refund.return_id,
             Refund.payment_id,
+            Refund.provider_payment_id.label("refund_provider_payment_id"),
             Refund.is_orphaned_capture_refund,
             Payment.order_id,
             Payment.provider_payment_id,
@@ -363,11 +379,17 @@ def reconcile_refund(
     if refund_hint.provider != "razorpay":
         raise ValueError("Unsupported refund provider")
 
+    is_orphaned_hint = bool(refund_hint.is_orphaned_capture_refund)
+    effective_hint_payment_id = (
+        (refund_hint.refund_provider_payment_id or refund_hint.provider_payment_id)
+        if is_orphaned_hint
+        else refund_hint.provider_payment_id
+    )
+
     if not refund_hint.provider_refund_id:
         if (
             refund_hint.order_business_id is None
             and refund_hint.status == "processing"
-            and not refund_hint.is_orphaned_capture_refund
         ):
             return _reconcile_missing_provider_refund_id(
                 db,
@@ -375,8 +397,9 @@ def reconcile_refund(
                 order_id=refund_hint.order_id,
                 payment_id=refund_hint.payment_id,
                 return_id=refund_hint.return_id,
-                hint_provider_payment_id=refund_hint.provider_payment_id,
+                hint_provider_payment_id=effective_hint_payment_id,
                 hint_refund_number=refund_hint.refund_number,
+                lock_capture_conflicts=is_orphaned_hint,
             )
         raise ValueError("Razorpay refund ID missing")
 
@@ -403,12 +426,15 @@ def reconcile_refund(
     # ------------------------------------------------------------------
     # Phase 3: Reacquire canonical locks & revalidate live DB state
     # ------------------------------------------------------------------
-    order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
-        db,
-        order_id=order_id,
-        return_id=return_id,
-        payment_id=payment_id,
-        refund_id=refund_id,
+    order, seller_orders, _, payment, locked_conflicts, refund = (
+        _lock_refund_hierarchy_with_conflicts(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            lock_capture_conflicts=is_orphaned_hint,
+        )
     )
     if order is None:
         raise ValueError("Associated order not found")
@@ -422,7 +448,10 @@ def reconcile_refund(
     if refund.provider_refund_id != gateway_refund_id:
         raise ValueError("Refund reference changed")
 
-    if gateway_response.get("payment_id") != payment.provider_payment_id:
+    expected_gateway_payment_id = resolve_refund_gateway_payment_id(
+        payment=payment, refund=refund
+    )
+    if gateway_response.get("payment_id") != expected_gateway_payment_id:
         raise ValueError("Gateway payment does not match internal payment")
 
     expected_paise = int(
@@ -449,6 +478,7 @@ def reconcile_refund(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
             else:
                 handle_failed_refund(
@@ -458,6 +488,7 @@ def reconcile_refund(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
                 )
             create_reconciliation_log(
                 db=db,
@@ -523,6 +554,7 @@ def reconcile_refund(
             payment=payment,
             refund=refund,
             gateway_payload=gateway_response,
+            capture_conflicts=locked_conflicts,
         )
     else:
         handle_failed_refund(
@@ -532,6 +564,7 @@ def reconcile_refund(
             payment=payment,
             refund=refund,
             gateway_payload=gateway_response,
+            capture_conflicts=locked_conflicts,
         )
 
     create_reconciliation_log(
