@@ -16,11 +16,19 @@ from app.models.refund import Refund
 from app.models.seller_order import SellerOrder
 
 from app.services.order_payment_service import (
+    recalculate_marketplace_order_refund_status,
     recalculate_order_payment_status,
+    recalculate_payment_refund_status,
+    recalculate_seller_order_refund_status,
 )
 from app.services.payment_service import (
     finalize_captured_payment,
     handle_failed_payment,
+)
+from app.services.refund_service import (
+    _lock_refund_hierarchy,
+    finalize_processed_refund,
+    handle_failed_refund,
 )
 
 logger = logging.getLogger(__name__)
@@ -287,44 +295,14 @@ def process_razorpay_webhook_event(
     }
 
 
-def recalculate_payment_refund_status(
-    db: Session,
-    payment: Payment,
-) -> None:
-    """
-    Recalculate payment status based on successfully processed refunds.
-    """
-
-    db.flush()
-
-    processed_amount = db.execute(
-        select(func.coalesce(func.sum(Refund.amount), 0))
-        .where(
-            Refund.payment_id == payment.id,
-            Refund.status == "processed",
-        )
-    ).scalar_one()
-
-    processed_amount = Decimal(str(processed_amount))
-    payment_amount = Decimal(str(payment.amount))
-
-    if processed_amount >= payment_amount:
-        payment.status = "refunded"
-
-    elif processed_amount > 0:
-        payment.status = "partially_refunded"
-
-    else:
-        payment.status = "captured"
-
-
 def process_refund_webhook(
     db: Session,
     event_type: str,
     payload: dict,
 ) -> dict:
     """
-    Process Razorpay refund webhook events.
+    Process Razorpay refund webhook events using canonical lock ordering and
+    converging on finalize_processed_refund / handle_failed_refund.
     """
 
     refund_entity = (
@@ -355,68 +333,65 @@ def process_refund_webhook(
     if gateway_status not in {"pending", "processed", "failed"}:
         raise ValueError("Invalid refund status")
 
-    # Locate refund without acquiring a lock.
+    # Locate identifiers using lock-free scalar projections without caching ORM entities.
     refund_hint = db.execute(
-        select(Refund)
+        select(
+            Refund.id,
+            Refund.payment_id,
+            Refund.return_id,
+            Payment.order_id,
+        )
+        .join(Payment, Payment.id == Refund.payment_id)
         .where(
             Refund.provider == "razorpay",
             Refund.provider_refund_id == gateway_refund_id,
         )
-    ).scalar_one_or_none()
+    ).one_or_none()
 
-    # Fallback to internal refund receipt.
+    # Fallback to internal refund receipt (or notes.refund_number).
     if refund_hint is None:
-        receipt = refund_entity.get("receipt")
+        notes = refund_entity.get("notes")
+        receipt = refund_entity.get("receipt") or (
+            notes.get("refund_number") if isinstance(notes, dict) else None
+        )
 
         if receipt:
             refund_hint = db.execute(
-                select(Refund)
+                select(
+                    Refund.id,
+                    Refund.payment_id,
+                    Refund.return_id,
+                    Payment.order_id,
+                )
+                .join(Payment, Payment.id == Refund.payment_id)
                 .where(
                     Refund.provider == "razorpay",
                     Refund.refund_number == receipt,
                 )
-            ).scalar_one_or_none()
+            ).one_or_none()
 
     if refund_hint is None:
         raise ValueError("Refund record not found")
 
-    # Read payment to identify the associated order.
-    payment_hint = db.get(Payment, refund_hint.payment_id)
-
-    if payment_hint is None:
-        raise ValueError("Associated payment not found")
-
-    # 1. Lock Order.
-    order = db.execute(
-        select(Order)
-        .where(Order.id == payment_hint.order_id)
-        .with_for_update()
-    ).scalar_one_or_none()
+    # Acquire canonical locks: Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC) -> Refund (id ASC)
+    order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
+        db,
+        order_id=refund_hint.order_id,
+        return_id=refund_hint.return_id,
+        payment_id=refund_hint.payment_id,
+        refund_id=refund_hint.id,
+    )
 
     if order is None:
         raise ValueError("Associated order not found")
 
-    # 2. Lock Payment.
-    payment = db.execute(
-        select(Payment)
-        .where(Payment.id == refund_hint.payment_id)
-        .with_for_update()
-    ).scalar_one_or_none()
-
     if payment is None:
         raise ValueError("Associated payment not found")
-
-    # 3. Lock Refund.
-    refund = db.execute(
-        select(Refund)
-        .where(Refund.id == refund_hint.id)
-        .with_for_update()
-    ).scalar_one_or_none()
 
     if refund is None:
         raise ValueError("Refund record not found")
 
-    # Validate the gateway data against our database.
+    # Validate the gateway data against live locked database records.
     if payment.provider_payment_id != gateway_payment_id:
         raise ValueError("Refund payment ID mismatch")
 
@@ -426,7 +401,6 @@ def process_refund_webhook(
     if gateway_currency != refund.currency:
         raise ValueError("Refund currency mismatch")
 
-    # Ensure an existing Razorpay refund ID cannot be replaced.
     if (
         refund.provider_refund_id
         and refund.provider_refund_id != gateway_refund_id
@@ -435,7 +409,7 @@ def process_refund_webhook(
 
     refund.provider_refund_id = gateway_refund_id
 
-    # A terminal state must never be overwritten by a stale event.
+    # A terminal state must never be overwritten by a stale or conflicting event.
     if refund.status in {"processed", "failed"}:
         if refund.status != gateway_status:
             return {
@@ -446,9 +420,26 @@ def process_refund_webhook(
                 "reconciliation_required": True,
             }
 
-        # Ensure associated payment and order statuses remain consistent.
-        recalculate_payment_refund_status(db, payment)
-        recalculate_order_payment_status(db, order)
+        if refund.status == "processed":
+            finalize_processed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=None,
+                order_payment_recalculator=recalculate_order_payment_status,
+            )
+        else:
+            handle_failed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=None,
+                order_payment_recalculator=recalculate_order_payment_status,
+            )
 
         return {
             "message": "Refund already in terminal state",
@@ -463,32 +454,44 @@ def process_refund_webhook(
     if event_type == "refund.created":
         if refund.status not in {"processing", "processed", "failed"}:
             refund.status = "pending"
+        refund.speed_processed = refund_entity.get("speed_processed")
+        refund.gateway_response = refund_entity
+        recalculate_payment_refund_status(db, payment)
+        if order.business_id is None:
+            for so in seller_orders:
+                recalculate_seller_order_refund_status(db, so)
+            recalculate_marketplace_order_refund_status(db, order, seller_orders)
+        recalculate_order_payment_status(db, order)
 
     elif event_type == "refund.processed":
         if gateway_status != "processed":
             raise ValueError(
                 "Refund processed event has invalid gateway status"
             )
-
-        refund.status = "processed"
-        refunds_processed_total.inc()
+        finalize_processed_refund(
+            db,
+            order=order,
+            seller_orders=seller_orders,
+            payment=payment,
+            refund=refund,
+            gateway_payload=refund_entity,
+            order_payment_recalculator=recalculate_order_payment_status,
+        )
 
     elif event_type == "refund.failed":
         if gateway_status != "failed":
             raise ValueError(
                 "Refund failed event has invalid gateway status"
             )
-
-        refund.status = "failed"
-
-    refund.speed_processed = refund_entity.get("speed_processed")
-    refund.gateway_response = refund_entity
-
-    recalculate_payment_refund_status(db, payment)
-    recalculate_order_payment_status(
-        db,
-        order,
-    )
+        handle_failed_refund(
+            db,
+            order=order,
+            seller_orders=seller_orders,
+            payment=payment,
+            refund=refund,
+            gateway_payload=refund_entity,
+            order_payment_recalculator=recalculate_order_payment_status,
+        )
 
     return {
         "message": "Refund webhook processed successfully",

@@ -291,10 +291,8 @@ def test_settlement_constraints_and_nullable_marketplace_payment_refund_links(
     assert refund.seller_order_id == so.id
 
 
-def test_postgres_migration_4_tables_and_columns_present():
-    from sqlalchemy import create_engine
-
-    pg_engine = create_engine(settings.DATABASE_URL)
+def test_postgres_migration_4_tables_and_columns_present(pg_isolated_session_factory):
+    pg_engine, _ = pg_isolated_session_factory
     insp = inspect(pg_engine)
     tables = set(insp.get_table_names())
     assert {
@@ -318,4 +316,3 @@ def test_postgres_migration_4_tables_and_columns_present():
         "gateway_fee_amount",
         "net_seller_amount",
     }.issubset(so_cols.keys())
-    pg_engine.dispose()

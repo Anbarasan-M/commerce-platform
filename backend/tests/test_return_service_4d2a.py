@@ -1149,7 +1149,9 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
     assert ctx["so_a"].refund_status == "none"
 
 
-def test_postgres_canonical_lock_order_and_concurrent_return_safety():
+def test_postgres_canonical_lock_order_and_concurrent_return_safety(
+    pg_isolated_session_factory,
+):
     """
     Verify on live PostgreSQL:
       1. Canonical FOR UPDATE lock sequence (Order -> SellerOrder -> Return -> Inventory variant_id ASC),
@@ -1157,8 +1159,7 @@ def test_postgres_canonical_lock_order_and_concurrent_return_safety():
       2. Concurrent overlapping return creation serializes without exceeding delivered quantity.
       3. Concurrent duplicate complete_return increments inventory exactly once.
     """
-    pg_engine = create_engine(settings.DATABASE_URL)
-    pg_factory = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+    pg_engine, pg_factory = pg_isolated_session_factory
     created_ids: dict = {}
 
     try:
@@ -1569,4 +1570,3 @@ def test_postgres_canonical_lock_order_and_concurrent_return_safety():
                 cleanup_db.commit()
             finally:
                 cleanup_db.close()
-        pg_engine.dispose()

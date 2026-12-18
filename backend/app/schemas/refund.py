@@ -1,8 +1,9 @@
+from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
 
 from app.schemas.pagination import PaginatedResponse
 
@@ -19,19 +20,40 @@ class RefundCreate(BaseModel):
     speed_requested: Literal["normal", "optimum"] = "normal"
 
 
+class AdminReturnRefundRequest(BaseModel):
+    override_amount: Decimal | None = Field(default=None, gt=0)
+    override_reason: str | None = Field(default=None, max_length=400)
+    reason: str | None = Field(default=None, max_length=400)
+    speed_requested: Literal["normal", "optimum"] = "normal"
+
+
+class AdminCancellationRefundRequest(BaseModel):
+    amount: Decimal | None = Field(default=None, gt=0)
+    include_shipping: bool = True
+    reason: str | None = Field(default=None, max_length=400)
+    speed_requested: Literal["normal", "optimum"] = "normal"
+
+
 class RefundResponse(BaseModel):
     id: UUID
     payment_id: UUID
     order_id: UUID
+    seller_order_id: UUID | None = None
+    return_id: UUID | None = None
     refund_number: str
     provider: str
-    provider_refund_id: str | None
+    provider_refund_id: str | None = None
     amount: Decimal
+    commissionable_refund_amount: Decimal | None = None
     currency: str
     status: str
-    reason: str | None
+    refund_type: str = "standard"
+    is_orphaned_capture_refund: bool = False
+    reason: str | None = None
     speed_requested: str
-    speed_processed: str | None
+    speed_processed: str | None = None
+    created_at: datetime
+    updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
 

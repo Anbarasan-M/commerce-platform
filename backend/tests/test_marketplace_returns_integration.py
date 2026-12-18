@@ -396,25 +396,9 @@ def _block_all_razorpay(monkeypatch):
 
 
 @pytest.fixture()
-def pg_session_factory():
-    """Provide a real PostgreSQL sessionmaker if PostgreSQL is reachable."""
-    db_url = os.getenv("POSTGRES_TEST_DATABASE_URL") or settings.DATABASE_URL
-    if not db_url.startswith("postgresql"):
-        pytest.skip("PostgreSQL URL not configured")
-
-    pg_engine = create_engine(db_url, connect_args={"connect_timeout": 2})
-    try:
-        conn = pg_engine.connect()
-        conn.close()
-    except OperationalError as exc:
-        pg_engine.dispose()
-        pytest.skip(f"PostgreSQL server not reachable: {exc}")
-
-    factory = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
-    try:
-        yield pg_engine, factory
-    finally:
-        pg_engine.dispose()
+def pg_session_factory(pg_isolated_session_factory):
+    """Provide an isolated disposable PostgreSQL sessionmaker."""
+    return pg_isolated_session_factory
 
 
 def _cleanup_pg_entities(

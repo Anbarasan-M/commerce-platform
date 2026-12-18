@@ -1,13 +1,19 @@
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
+from app.api.admin_refunds import (
+    apply_refund_dispatch_http_status,
+    http_error_for_refund_value_error,
+)
 from app.api.dependencies import require_marketplace_admin
 from app.database.dependencies import get_db
 from app.models.user import User
+from app.schemas.refund import AdminReturnRefundRequest, RefundResponse
 from app.schemas.returns import ReturnListResponse, ReturnResponse
+from app.services.refund_service import initiate_marketplace_return_refund
 from app.services.return_service import get_admin_return_by_id, list_admin_returns
 
 router = APIRouter(
@@ -57,3 +63,38 @@ def get_return_detail_for_admin(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         )
+
+
+@router.post(
+    "/{return_id}/refund",
+    response_model=RefundResponse,
+    responses={
+        202: {"model": RefundResponse},
+        502: {"model": RefundResponse},
+    },
+)
+def initiate_admin_return_refund(
+    return_id: UUID,
+    response: Response,
+    payload: AdminReturnRefundRequest = Body(default_factory=AdminReturnRefundRequest),
+    current_user: User = Depends(require_marketplace_admin),
+    db: Session = Depends(get_db),
+):
+    """Initiate an admin-only refund for a completed marketplace return."""
+    try:
+        refund = initiate_marketplace_return_refund(
+            db,
+            return_id=return_id,
+            actor_user=current_user,
+            override_amount=payload.override_amount,
+            override_reason=payload.override_reason,
+            reason=payload.reason,
+            speed_requested=payload.speed_requested,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise http_error_for_refund_value_error(exc)
+
+    apply_refund_dispatch_http_status(response, refund)
+    return refund

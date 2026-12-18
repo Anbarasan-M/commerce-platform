@@ -5,7 +5,7 @@ from math import ceil
 import uuid
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.metrics import checkout_failures_total, orders_created_total
@@ -17,6 +17,7 @@ from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
+from app.models.refund import Refund
 from app.models.seller_order import SellerOrder
 from app.models.store import Store
 from app.services.inventory_reservation_service import (
@@ -26,7 +27,7 @@ from app.services.inventory_reservation_service import (
     release_reservations_for_seller_order,
 )
 from app.services.order_payment_service import (
-    get_order_net_paid,
+    get_order_payment_coverage,
     recalculate_order_payment_status,
 )
 
@@ -96,6 +97,7 @@ def _serialize_seller_order(so: SellerOrder, items: list[OrderItem]) -> dict:
         "discount_amount": so.discount_amount,
         "total_amount": so.total_amount,
         "status": so.status,
+        "refund_status": so.refund_status,
         "items": items,
         "created_at": so.created_at,
         "updated_at": so.updated_at,
@@ -597,11 +599,55 @@ def update_seller_order_status(
 
         if new_status in {"confirmed", "processing"}:
             recalculate_order_payment_status(db, order)
-            net_paid = get_order_net_paid(db, order)
-            if net_paid < Decimal(str(order.total_amount)):
+            total_paid, _, net_paid = get_order_payment_coverage(db, order)
+            order_total = Decimal(str(order.total_amount))
+            if total_paid < order_total:
                 raise ValueError(
                     f"Cannot move seller order to {new_status}. "
-                    f"Outstanding amount: {order.total_amount - net_paid}"
+                    f"Outstanding amount: {order_total - total_paid}"
+                )
+
+            # Exclude cancelled sibling SellerOrders and subtract processed non-orphaned
+            # refunds already settled against non-cancelled SellerOrders (e.g. delivered
+            # return refunds) so refunding Seller A never blocks an adequately funded
+            # active Seller B, while still blocking underfunded SellerOrders.
+            active_seller_orders = [s for s in seller_orders if s.status != "cancelled"]
+            active_so_ids = [s.id for s in active_seller_orders]
+            refunded_by_so: dict[UUID, Decimal] = {}
+            if active_so_ids:
+                refund_rows = db.execute(
+                    select(
+                        Refund.seller_order_id,
+                        func.coalesce(func.sum(Refund.amount), 0),
+                    )
+                    .where(
+                        Refund.seller_order_id.in_(active_so_ids),
+                        Refund.status == "processed",
+                        Refund.is_orphaned_capture_refund.is_(False),
+                    )
+                    .group_by(Refund.seller_order_id)
+                ).all()
+                refunded_by_so = {
+                    so_id: Decimal(str(amt))
+                    for so_id, amt in refund_rows
+                    if so_id is not None
+                }
+
+            active_required_total = sum(
+                (
+                    max(
+                        Decimal("0.00"),
+                        Decimal(str(s.total_amount))
+                        - refunded_by_so.get(s.id, Decimal("0.00")),
+                    )
+                    for s in active_seller_orders
+                ),
+                Decimal("0.00"),
+            )
+            if net_paid < active_required_total:
+                raise ValueError(
+                    f"Cannot move seller order to {new_status}. "
+                    f"Outstanding amount: {active_required_total - net_paid}"
                 )
 
         allowed = SELLER_ORDER_TRANSITIONS.get(so.status, set())

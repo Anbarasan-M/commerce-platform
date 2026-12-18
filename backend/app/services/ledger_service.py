@@ -3,7 +3,7 @@ from math import ceil
 import uuid
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -263,6 +263,198 @@ def post_seller_order_capture_entries(
             description=desc,
         )
         posted.append(entry)
+
+    return posted
+
+
+def calculate_proportional_commission_reversal(
+    db: Session,
+    *,
+    seller_order: SellerOrder,
+    refund: Refund,
+) -> Decimal:
+    """
+    Compute proportional positive commission reversal for a marketplace refund
+    using Decimal ROUND_HALF_UP and an exact final-remainder adjustment.
+
+    Caller must hold FOR UPDATE locks on Order -> SellerOrder (id ASC) -> Refund
+    so cumulative ledger and refund aggregations are serialized.
+    """
+    original_commission = Decimal(str(seller_order.commission_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    commissionable_base = max(
+        Decimal("0.00"),
+        Decimal(str(seller_order.subtotal))
+        - Decimal(str(seller_order.discount_amount)),
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    if (
+        refund.commissionable_refund_amount is None
+        or original_commission <= Decimal("0.00")
+        or commissionable_base <= Decimal("0.00")
+    ):
+        return Decimal("0.00")
+
+    refund_comm_base = _require_decimal(
+        Decimal(str(refund.commissionable_refund_amount)),
+        "commissionable_refund_amount",
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    if refund_comm_base <= Decimal("0.00"):
+        return Decimal("0.00")
+
+    already_reversed_raw = db.execute(
+        select(func.coalesce(func.sum(SellerLedgerEntry.amount), 0)).where(
+            SellerLedgerEntry.seller_order_id == seller_order.id,
+            SellerLedgerEntry.entry_type == "commission_reversal",
+            or_(
+                SellerLedgerEntry.refund_id.is_(None),
+                SellerLedgerEntry.refund_id != refund.id,
+            ),
+        )
+    ).scalar_one()
+    already_reversed = Decimal(str(already_reversed_raw)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    remaining_commission = max(
+        Decimal("0.00"),
+        original_commission - already_reversed,
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    if remaining_commission <= Decimal("0.00"):
+        return Decimal("0.00")
+
+    settled_debit_exists = exists(
+        select(SellerLedgerEntry.id).where(
+            SellerLedgerEntry.refund_id == Refund.id,
+            SellerLedgerEntry.entry_type == "refund_debit",
+        )
+    )
+    prior_comm_refunded_raw = db.execute(
+        select(
+            func.coalesce(
+                func.sum(func.coalesce(Refund.commissionable_refund_amount, 0)),
+                0,
+            )
+        ).where(
+            Refund.seller_order_id == seller_order.id,
+            Refund.status == "processed",
+            Refund.is_orphaned_capture_refund.is_(False),
+            Refund.id != refund.id,
+            settled_debit_exists,
+        )
+    ).scalar_one()
+    prior_comm_refunded = Decimal(str(prior_comm_refunded_raw)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+
+    cumulative_comm_refunded = prior_comm_refunded + refund_comm_base
+    if cumulative_comm_refunded >= commissionable_base:
+        return remaining_commission
+
+    target_cum_reversal = (
+        original_commission * cumulative_comm_refunded / commissionable_base
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    incremental = max(
+        Decimal("0.00"),
+        target_cum_reversal - already_reversed,
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    return min(incremental, remaining_commission).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+
+
+def post_seller_order_refund_entries(
+    db: Session,
+    *,
+    refund: Refund,
+    seller_order: SellerOrder,
+    payment: Payment,
+) -> list[SellerLedgerEntry]:
+    """
+    Idempotently post processed refund entries for a marketplace SellerOrder:
+      - refund_debit (-): exact customer refund amount
+      - commission_reversal (+): proportional reversal (when > 0)
+
+    Gateway processing fees are intentionally NOT reversed on refunds.
+    Idempotent replay never duplicates entries or raises false remainder-drift errors.
+    """
+    if refund.is_orphaned_capture_refund:
+        raise ValueError("Orphaned capture refunds cannot post seller ledger entries")
+    if refund.seller_order_id != seller_order.id:
+        raise ValueError("Refund does not belong to the specified SellerOrder")
+    if refund.payment_id != payment.id:
+        raise ValueError("Refund does not belong to the specified Payment")
+
+    if (
+        seller_order.currency.upper() != refund.currency.upper()
+        or refund.currency.upper() != payment.currency.upper()
+    ):
+        raise ValueError(
+            f"Currency mismatch between SellerOrder ({seller_order.currency}), "
+            f"Payment ({payment.currency}), and Refund ({refund.currency})"
+        )
+
+    posted: list[SellerLedgerEntry] = []
+    debit_amount = -Decimal(str(refund.amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    debit_entry, _ = post_ledger_entry(
+        db,
+        business_id=seller_order.business_id,
+        entry_type="refund_debit",
+        amount=debit_amount,
+        currency=refund.currency,
+        source_type="refund",
+        source_id=refund.id,
+        seller_order_id=seller_order.id,
+        payment_id=payment.id,
+        refund_id=refund.id,
+        description=(
+            f"Refund {refund.refund_number} debit for {seller_order.seller_order_number}"
+        ),
+    )
+    posted.append(debit_entry)
+
+    # Preserve existing reversal entry on replay without recalculating against newer refunds.
+    existing_reversal = db.execute(
+        select(SellerLedgerEntry).where(
+            SellerLedgerEntry.business_id == seller_order.business_id,
+            SellerLedgerEntry.source_type == "refund",
+            SellerLedgerEntry.source_id == refund.id,
+            SellerLedgerEntry.entry_type == "commission_reversal",
+        )
+    ).scalar_one_or_none()
+    if existing_reversal is not None:
+        if existing_reversal.currency.upper() != refund.currency.upper():
+            raise ValueError("Conflicting duplicate commission reversal currency")
+        posted.append(existing_reversal)
+        return posted
+
+    reversal_amount = calculate_proportional_commission_reversal(
+        db,
+        seller_order=seller_order,
+        refund=refund,
+    )
+    if reversal_amount > Decimal("0.00"):
+        rev_entry, _ = post_ledger_entry(
+            db,
+            business_id=seller_order.business_id,
+            entry_type="commission_reversal",
+            amount=reversal_amount,
+            currency=refund.currency,
+            source_type="refund",
+            source_id=refund.id,
+            seller_order_id=seller_order.id,
+            payment_id=payment.id,
+            refund_id=refund.id,
+            description=(
+                f"Commission reversal for refund {refund.refund_number} "
+                f"on {seller_order.seller_order_number}"
+            ),
+        )
+        posted.append(rev_entry)
 
     return posted
 

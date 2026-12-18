@@ -220,9 +220,9 @@ def _seed_pg_marketplace_order(
 
 def test_postgres_reconcile_calls_gateway_outside_db_locks_and_supports_order_lookup(
     monkeypatch,
+    pg_isolated_session_factory,
 ):
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+    pg_engine, SessionLocal = pg_isolated_session_factory
     setup_db = SessionLocal()
     try:
         seeded = _seed_pg_marketplace_order(setup_db, provider_payment_id=None)
@@ -300,12 +300,12 @@ def test_postgres_reconcile_calls_gateway_outside_db_locks_and_supports_order_lo
         assert inv.reserved_quantity == 2
     finally:
         check_db.close()
-        pg_engine.dispose()
 
 
-def test_postgres_delayed_captured_webhook_after_failed_preserves_failed_and_logs_mismatch():
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+def test_postgres_delayed_captured_webhook_after_failed_preserves_failed_and_logs_mismatch(
+    pg_isolated_session_factory,
+):
+    _, SessionLocal = pg_isolated_session_factory
     setup_db = SessionLocal()
     try:
         seeded = _seed_pg_marketplace_order(setup_db)
@@ -411,12 +411,12 @@ def test_postgres_delayed_captured_webhook_after_failed_preserves_failed_and_log
         ).delete(synchronize_session=False)
         setup_db.commit()
         setup_db.close()
-        pg_engine.dispose()
 
 
-def test_postgres_concurrent_failed_and_captured_webhooks_stay_consistent():
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+def test_postgres_concurrent_failed_and_captured_webhooks_stay_consistent(
+    pg_isolated_session_factory,
+):
+    _, SessionLocal = pg_isolated_session_factory
     setup_db = SessionLocal()
     try:
         seeded = _seed_pg_marketplace_order(setup_db)
@@ -511,14 +511,13 @@ def test_postgres_concurrent_failed_and_captured_webhooks_stay_consistent():
         ).delete(synchronize_session=False)
         check_db.commit()
         check_db.close()
-        pg_engine.dispose()
 
 
 def test_postgres_concurrent_verify_and_reconcile_without_provider_payment_id(
     monkeypatch,
+    pg_isolated_session_factory,
 ):
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+    _, SessionLocal = pg_isolated_session_factory
     setup_db = SessionLocal()
     try:
         seeded = _seed_pg_marketplace_order(setup_db, provider_payment_id=None)
@@ -606,4 +605,3 @@ def test_postgres_concurrent_verify_and_reconcile_without_provider_payment_id(
         assert len(entries) == 3  # gross_earning, marketplace_commission, gateway_fee
     finally:
         check_db.close()
-        pg_engine.dispose()

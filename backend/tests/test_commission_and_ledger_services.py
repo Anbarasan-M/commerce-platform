@@ -374,9 +374,9 @@ def test_ledger_idempotency_immutability_currency_and_balances(
 def test_postgres_concurrent_duplicate_ledger_posting(
     create_user,
     create_business_with_membership,
+    pg_isolated_session_factory,
 ):
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+    _, SessionLocal = pg_isolated_session_factory
     setup_db = SessionLocal()
     src_id = uuid.uuid4()
     biz_id = None
@@ -447,12 +447,12 @@ def test_postgres_concurrent_duplicate_ledger_posting(
         assert len(count) == 1
     finally:
         setup_db.close()
-        pg_engine.dispose()
 
 
-def test_postgres_direct_sql_update_and_delete_on_ledger_rejected():
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+def test_postgres_direct_sql_update_and_delete_on_ledger_rejected(
+    pg_isolated_session_factory,
+):
+    _, SessionLocal = pg_isolated_session_factory
     db = SessionLocal()
 
     try:
@@ -508,4 +508,3 @@ def test_postgres_direct_sql_update_and_delete_on_ledger_rejected():
     finally:
         db.rollback()
         db.close()
-        pg_engine.dispose()

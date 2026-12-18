@@ -678,9 +678,9 @@ def test_payment_failure_with_multiple_attempts_and_sequential_retry(
 
 def test_postgres_concurrent_verification_webhook_and_reconciliation_idempotency(
     monkeypatch,
+    pg_isolated_session_factory,
 ):
-    pg_engine = create_engine(settings.DATABASE_URL)
-    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+    _, SessionLocal = pg_isolated_session_factory
     setup_db = SessionLocal()
 
     try:
@@ -940,4 +940,3 @@ def test_postgres_concurrent_verification_webhook_and_reconciliation_idempotency
         assert len(entries) == 6
     finally:
         verify_db.close()
-        pg_engine.dispose()

@@ -1,23 +1,39 @@
+from decimal import Decimal, ROUND_HALF_UP
+import json
 import logging
+from typing import Callable
 import uuid
 
-from decimal import Decimal
-from sqlalchemy import select, func
+import razorpay.errors
+import requests
+from sqlalchemy import exists, select, func
 from sqlalchemy.orm import Session
 
-from app.models.payment import Payment
-from app.models.refund import Refund
-from app.schemas.refund import RefundCreate
-
+from app.core.error_handling import ExternalServiceError
 from app.core.metrics import refunds_processed_total
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.payment import Payment
+from app.models.refund import Refund
 from app.models.returns import Return, ReturnItem
-from app.models.shipment import ShipmentItem
+from app.models.seller_order import SellerOrder
+from app.models.shipment import Shipment, ShipmentItem
+from app.models.user import User
+from app.schemas.refund import RefundCreate
 
-from app.services.payment_gateway import create_razorpay_refund, fetch_razorpay_refund
-from app.services.order_payment_service import recalculate_order_payment_status
-from app.services.payment_webhook_service import recalculate_payment_refund_status
+from app.services.ledger_service import post_seller_order_refund_entries
+from app.services.payment_gateway import (
+    create_razorpay_refund,
+    fetch_razorpay_payment_refunds,
+    fetch_razorpay_refund,
+    match_razorpay_refund_by_receipt,
+)
+from app.services.order_payment_service import (
+    recalculate_marketplace_order_refund_status,
+    recalculate_order_payment_status,
+    recalculate_payment_refund_status,
+    recalculate_seller_order_refund_status,
+)
 from app.services.pagination import (
     apply_sorting,
     build_paginated_response,
@@ -29,8 +45,10 @@ logger = logging.getLogger(__name__)
 
 REFUND_SORT_COLUMNS = {
     "created_at": Refund.created_at,
+    "updated_at": Refund.updated_at,
     "amount": Refund.amount,
     "status": Refund.status,
+    "refund_type": Refund.refund_type,
 }
 
 
@@ -41,9 +59,320 @@ REFUNDABLE_PAYMENT_STATUSES = {
     "partially_refunded",
 }
 
+MONEY_QUANT = Decimal("0.01")
+
 
 def generate_refund_number() -> str:
     return f"REF-{uuid.uuid4().hex[:12].upper()}"
+
+
+def _require_decimal(value: Decimal, field_name: str) -> Decimal:
+    if (
+        isinstance(value, bool)
+        or isinstance(value, float)
+        or not isinstance(value, Decimal)
+    ):
+        raise TypeError(f"{field_name} must be a Decimal, never float")
+    return value
+
+
+def _require_marketplace_admin(actor_user: User | None) -> User:
+    if (
+        actor_user is None
+        or not getattr(actor_user, "is_active", False)
+        or "MARKETPLACE_ADMIN" not in actor_user.role_names
+    ):
+        raise PermissionError(
+            "Only active MARKETPLACE_ADMIN can authorize marketplace refunds"
+        )
+    return actor_user
+
+
+def _lock_refund_hierarchy(
+    db: Session,
+    *,
+    order_id: uuid.UUID,
+    return_id: uuid.UUID | None = None,
+    payment_id: uuid.UUID | None = None,
+    refund_id: uuid.UUID | None = None,
+    business_id: uuid.UUID | None = None,
+) -> tuple[Order | None, list[SellerOrder], Return | None, Payment | None, Refund | None]:
+    """
+    Acquire row locks strictly in canonical hierarchy order with fresh DB reads:
+      Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC) -> Refund (id ASC).
+    """
+    order_stmt = select(Order).where(Order.id == order_id)
+    if business_id is not None:
+        order_stmt = order_stmt.where(Order.business_id == business_id)
+    order = db.execute(
+        order_stmt.execution_options(populate_existing=True).with_for_update()
+    ).scalar_one_or_none()
+    if order is None:
+        return None, [], None, None, None
+
+    seller_orders = (
+        db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+
+    locked_return = None
+    if return_id is not None:
+        ret_stmt = select(Return).where(
+            Return.id == return_id,
+            Return.order_id == order.id,
+        )
+        if business_id is not None:
+            ret_stmt = ret_stmt.where(Return.business_id == business_id)
+        locked_return = db.execute(
+            ret_stmt.order_by(Return.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+    locked_payment = None
+    if payment_id is not None:
+        pay_stmt = select(Payment).where(
+            Payment.id == payment_id,
+            Payment.order_id == order.id,
+        )
+        if business_id is not None:
+            pay_stmt = pay_stmt.where(Payment.business_id == business_id)
+        locked_payment = db.execute(
+            pay_stmt.order_by(Payment.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+    locked_refund = None
+    if refund_id is not None:
+        ref_stmt = select(Refund).where(
+            Refund.id == refund_id,
+            Refund.order_id == order.id,
+        )
+        if locked_payment is not None:
+            ref_stmt = ref_stmt.where(Refund.payment_id == locked_payment.id)
+        locked_refund = db.execute(
+            ref_stmt.order_by(Refund.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+    return order, seller_orders, locked_return, locked_payment, locked_refund
+
+
+def _validate_refund_gateway_payload(
+    *,
+    payment: Payment,
+    refund: Refund,
+    gateway_payload: dict | None,
+    expected_status: str | None = None,
+) -> dict | None:
+    if gateway_payload is None:
+        return None
+
+    gateway_refund_id = gateway_payload.get("id")
+    if (
+        gateway_refund_id
+        and refund.provider_refund_id
+        and refund.provider_refund_id != gateway_refund_id
+    ):
+        raise ValueError("Refund ID mismatch")
+
+    gateway_payment_id = gateway_payload.get("payment_id")
+    if (
+        gateway_payment_id is not None
+        and payment.provider_payment_id is not None
+        and gateway_payment_id != payment.provider_payment_id
+    ):
+        raise ValueError("Gateway payment does not match internal payment")
+
+    expected_paise = int(
+        (Decimal(str(refund.amount)) * Decimal("100")).quantize(
+            Decimal("1"), rounding=ROUND_HALF_UP
+        )
+    )
+    if "amount" in gateway_payload and int(gateway_payload.get("amount", -1)) != expected_paise:
+        raise ValueError("Refund amount mismatch")
+
+    if (
+        "currency" in gateway_payload
+        and gateway_payload.get("currency") != refund.currency
+    ):
+        raise ValueError("Refund currency mismatch")
+
+    if (
+        expected_status is not None
+        and "status" in gateway_payload
+        and gateway_payload.get("status") != expected_status
+    ):
+        raise ValueError(f"Expected gateway refund status '{expected_status}'")
+
+    return {
+        "id": gateway_refund_id or refund.provider_refund_id,
+        "status": gateway_payload.get("status"),
+        "amount": gateway_payload.get("amount"),
+        "currency": gateway_payload.get("currency"),
+        "payment_id": gateway_payment_id,
+        "speed_requested": gateway_payload.get("speed_requested"),
+        "speed_processed": gateway_payload.get("speed_processed"),
+        "acquirer_data": gateway_payload.get("acquirer_data"),
+    }
+
+
+def _recalculate_after_refund_change(
+    db: Session,
+    *,
+    order: Order,
+    seller_orders: list[SellerOrder],
+    payment: Payment,
+    order_payment_recalculator: Callable | None = None,
+) -> None:
+    db.flush()
+    recalculate_payment_refund_status(db, payment)
+    if order.business_id is None:
+        for so in seller_orders:
+            recalculate_seller_order_refund_status(db, so)
+        recalculate_marketplace_order_refund_status(db, order, seller_orders)
+    recalc_fn = order_payment_recalculator or recalculate_order_payment_status
+    recalc_fn(db, order)
+
+
+def finalize_processed_refund(
+    db: Session,
+    *,
+    order: Order,
+    seller_orders: list[SellerOrder],
+    payment: Payment,
+    refund: Refund,
+    gateway_payload: dict | None = None,
+    order_payment_recalculator: Callable | None = None,
+) -> bool:
+    """
+    Canonical idempotent convergence handler for a processed refund, shared across:
+      - Synchronous Razorpay submission / verification
+      - refund.processed webhook processing
+      - Refund reconciliation
+
+    Precondition: caller holds FOR UPDATE locks in canonical order:
+      Order -> SellerOrder (id ASC) -> Return (id ASC, if present) -> Payment (id ASC) -> Refund (id ASC).
+
+    Returns True if this call transitioned the refund into 'processed'; False on idempotent replay.
+    Does not commit or rollback.
+    """
+    if payment.order_id != order.id or refund.order_id != order.id or refund.payment_id != payment.id:
+        raise ValueError("Refund, payment, and order associations do not match")
+
+    seller_order: SellerOrder | None = None
+    if refund.seller_order_id is not None:
+        seller_order = next(
+            (so for so in seller_orders if so.id == refund.seller_order_id), None
+        )
+        if seller_order is None or seller_order.marketplace_order_id != order.id:
+            raise ValueError("Refund SellerOrder does not belong to parent order")
+
+    normalized_response = _validate_refund_gateway_payload(
+        payment=payment,
+        refund=refund,
+        gateway_payload=gateway_payload,
+        expected_status="processed" if gateway_payload is not None else None,
+    )
+
+    if refund.status == "failed":
+        raise ValueError("Cannot mark a failed refund as processed")
+
+    newly_processed = refund.status != "processed"
+
+    if normalized_response is not None:
+        if normalized_response.get("id"):
+            refund.provider_refund_id = normalized_response["id"]
+        if normalized_response.get("speed_requested"):
+            refund.speed_requested = normalized_response["speed_requested"]
+        if "speed_processed" in normalized_response and normalized_response["speed_processed"] is not None:
+            refund.speed_processed = normalized_response["speed_processed"]
+        refund.gateway_response = normalized_response
+
+    refund.status = "processed"
+    if newly_processed:
+        refunds_processed_total.inc()
+
+    if (
+        order.business_id is None
+        and not refund.is_orphaned_capture_refund
+        and seller_order is not None
+    ):
+        post_seller_order_refund_entries(
+            db,
+            refund=refund,
+            seller_order=seller_order,
+            payment=payment,
+        )
+
+    _recalculate_after_refund_change(
+        db,
+        order=order,
+        seller_orders=seller_orders,
+        payment=payment,
+        order_payment_recalculator=order_payment_recalculator,
+    )
+    return newly_processed
+
+
+def handle_failed_refund(
+    db: Session,
+    *,
+    order: Order,
+    seller_orders: list[SellerOrder],
+    payment: Payment,
+    refund: Refund,
+    gateway_payload: dict | None = None,
+    order_payment_recalculator: Callable | None = None,
+) -> bool:
+    """
+    Canonical idempotent handler for a definitively failed gateway refund.
+
+    Releases reserved refundable balance without posting any seller ledger entries
+    while preserving terminal 'processed' refunds from ever being downgraded.
+    """
+    if payment.order_id != order.id or refund.order_id != order.id or refund.payment_id != payment.id:
+        raise ValueError("Refund, payment, and order associations do not match")
+
+    normalized_response = _validate_refund_gateway_payload(
+        payment=payment,
+        refund=refund,
+        gateway_payload=gateway_payload,
+        expected_status="failed" if gateway_payload is not None else None,
+    )
+
+    if refund.status == "processed":
+        raise ValueError("Cannot mark a processed refund as failed")
+
+    newly_failed = refund.status != "failed"
+    if normalized_response is not None:
+        if normalized_response.get("id"):
+            refund.provider_refund_id = normalized_response["id"]
+        if normalized_response.get("speed_requested"):
+            refund.speed_requested = normalized_response["speed_requested"]
+        if "speed_processed" in normalized_response and normalized_response["speed_processed"] is not None:
+            refund.speed_processed = normalized_response["speed_processed"]
+        refund.gateway_response = normalized_response
+
+    refund.status = "failed"
+
+    _recalculate_after_refund_change(
+        db,
+        order=order,
+        seller_orders=seller_orders,
+        payment=payment,
+        order_payment_recalculator=order_payment_recalculator,
+    )
+    return newly_failed
 
 
 def _create_refund_record(
@@ -73,7 +402,7 @@ def _create_refund_record(
     if not payment.provider_payment_id:
         raise ValueError("Gateway payment ID is missing")
 
-    # Calculate the amount already refunded or reserved.
+    # Calculate the amount already refunded or reserved (excluding orphaned capture refunds).
     reserved_amount = db.execute(
         select(
             func.coalesce(
@@ -82,6 +411,7 @@ def _create_refund_record(
             )
         ).where(
             Refund.payment_id == payment.id,
+            Refund.is_orphaned_capture_refund.is_(False),
             Refund.status.in_(
                 ACTIVE_REFUND_STATUSES | {"processed"}
             ),
@@ -139,16 +469,22 @@ def initiate_refund(
 ) -> Refund:
 
     try:
-        payment = db.execute(
-            select(Payment)
-            .where(
+        payment_hint = db.execute(
+            select(Payment.id, Payment.order_id).where(
                 Payment.id == payment_id,
                 Payment.business_id == business_id,
             )
-            .with_for_update()
-        ).scalar_one_or_none()
+        ).one_or_none()
+        if not payment_hint:
+            raise ValueError("Payment not found")
 
-        if not payment:
+        order, _, _, payment, _ = _lock_refund_hierarchy(
+            db,
+            order_id=payment_hint.order_id,
+            payment_id=payment_id,
+            business_id=business_id,
+        )
+        if not order or not payment:
             raise ValueError("Payment not found")
 
         refund = _create_refund_record(
@@ -168,122 +504,107 @@ def initiate_refund(
         raise
 
 
-def submit_refund_to_razorpay(
+def _dispatch_razorpay_refund_and_converge(
     db: Session,
-    business_id: uuid.UUID,
+    *,
     refund_id: uuid.UUID,
+    order_id: uuid.UUID,
+    return_id: uuid.UUID | None,
+    payment_id: uuid.UUID,
+    business_id: uuid.UUID | None,
+    gateway_payment_id: str,
+    expected_currency: str,
+    amount_in_paise: int,
+    refund_number: str,
+    speed_requested: str,
+    require_marketplace: bool,
+    preserve_processing_on_timeout: bool,
 ) -> Refund:
+    """
+    Execute Razorpay refund creation strictly OUTSIDE database locks/transactions,
+    then reacquire canonical locks with populate_existing=True to persist the outcome.
 
-    # --------------------------------------------------
-    # 1. Read identifiers without acquiring locks.
-    # --------------------------------------------------
-
-    refund_hint = db.execute(
-        select(
-            Refund.id,
-            Refund.payment_id,
-            Payment.order_id,
-        )
-        .join(Payment, Refund.payment_id == Payment.id)
-        .where(
-            Refund.id == refund_id,
-            Payment.business_id == business_id,
-        )
-    ).one_or_none()
-
-    if not refund_hint:
-        raise ValueError("Refund not found")
-
-    payment_id = refund_hint.payment_id
-    order_id = refund_hint.order_id
-
-    db.rollback()
-
-    # --------------------------------------------------
-    # 2. Lock records in standard order.
-    # Order -> Payment -> Refund
-    # --------------------------------------------------
-
-    try:
-        order = db.execute(
-            select(Order)
-            .where(
-                Order.id == order_id,
-                Order.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not order:
-            raise ValueError("Associated order not found")
-
-        payment = db.execute(
-            select(Payment)
-            .where(
-                Payment.id == payment_id,
-                Payment.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not payment:
-            raise ValueError("Associated payment not found")
-
-        refund = db.execute(
-            select(Refund)
-            .where(
-                Refund.id == refund_id,
-                Refund.payment_id == payment.id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not refund:
-            raise ValueError("Refund not found")
-
-        if refund.provider != "razorpay":
-            raise ValueError("Unsupported refund provider")
-
-        if refund.status != "pending":
-            raise ValueError("Only pending refunds can be submitted")
-
-        if not payment.provider_payment_id:
-            raise ValueError("Gateway payment ID is missing")
-
-        # Mark processing before external API call.
-        refund.status = "processing"
-
-        # Preserve the values needed after the transaction.
-        gateway_payment_id = payment.provider_payment_id
-        amount_in_paise = int(refund.amount * 100)
-        refund_number = refund.refund_number
-        refund_speed = refund.speed_requested
-
-        db.commit()
-
-    except Exception:
+    Precondition: TX1 has already committed Refund in 'processing' status.
+    Ambiguous network/gateway errors preserve 'processing' so reserved balance stays
+    protected and create_razorpay_refund is never blindly called twice.
+    """
+    if db.in_transaction():
         db.rollback()
-        raise
-
-    # --------------------------------------------------
-    # 3. Make external API call outside the transaction.
-    # --------------------------------------------------
 
     try:
         gateway_response = create_razorpay_refund(
             payment_id=gateway_payment_id,
             amount=amount_in_paise,
             refund_number=refund_number,
-            speed=refund_speed,
+            speed=speed_requested,
         )
-
-    except Exception:
-        # Keep processing for reconciliation.
+    except razorpay.errors.BadRequestError as exc:
+        if not preserve_processing_on_timeout:
+            raise
+        # Definitive provider 400 rejection before refund creation: mark failed cleanly.
+        try:
+            order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
+                db,
+                order_id=order_id,
+                return_id=return_id,
+                payment_id=payment_id,
+                refund_id=refund_id,
+                business_id=business_id,
+            )
+            if order and payment and refund and refund.status == "processing":
+                refund.gateway_response = {"error": str(exc)}
+                handle_failed_refund(
+                    db,
+                    order=order,
+                    seller_orders=seller_orders,
+                    payment=payment,
+                    refund=refund,
+                    gateway_payload=None,
+                )
+                db.commit()
+                db.refresh(refund)
+                return refund
+            if order and payment and refund and refund.status == "processed":
+                finalize_processed_refund(
+                    db,
+                    order=order,
+                    seller_orders=seller_orders,
+                    payment=payment,
+                    refund=refund,
+                    gateway_payload=None,
+                )
+                db.commit()
+                db.refresh(refund)
+                return refund
+            db.rollback()
+            raise
+        except Exception:
+            db.rollback()
+            raise
+    except (
+        razorpay.errors.GatewayError,
+        razorpay.errors.ServerError,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        ExternalServiceError,
+        RuntimeError,
+        requests.exceptions.RequestException,
+        json.JSONDecodeError,
+    ) as exc:
+        if not preserve_processing_on_timeout:
+            raise
+        # Ambiguous timeout / network failure: keep 'processing' and reserved balance intact.
+        logger.warning(
+            "Ambiguous Razorpay timeout/error submitting refund %s; preserving processing state: %s",
+            refund_id,
+            exc,
+        )
+        db.rollback()
+        refreshed = db.get(Refund, refund_id)
+        if refreshed is not None:
+            return refreshed
         raise
-
-    # --------------------------------------------------
-    # 4. Validate gateway response.
-    # --------------------------------------------------
 
     gateway_refund_id = gateway_response.get("id")
     gateway_status = gateway_response.get("status")
@@ -300,52 +621,28 @@ def submit_refund_to_razorpay(
     if int(gateway_response.get("amount", -1)) != amount_in_paise:
         raise ValueError("Gateway refund amount mismatch")
 
-    if gateway_response.get("currency") != payment.currency:
+    if gateway_response.get("currency") != expected_currency:
         raise ValueError("Gateway refund currency mismatch")
 
-    # --------------------------------------------------
-    # 5. Reacquire locks after the API call.
-    # A webhook may have updated these records meanwhile.
-    # --------------------------------------------------
-
     try:
-        order = db.execute(
-            select(Order)
-            .where(
-                Order.id == order_id,
-                Order.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
+        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            business_id=business_id,
+        )
 
         if not order:
             raise ValueError("Associated order not found")
-
-        payment = db.execute(
-            select(Payment)
-            .where(
-                Payment.id == payment_id,
-                Payment.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
+        if require_marketplace and order.business_id is not None:
+            raise ValueError("Only marketplace refunds are supported here")
         if not payment:
             raise ValueError("Associated payment not found")
-
-        refund = db.execute(
-            select(Refund)
-            .where(
-                Refund.id == refund_id,
-                Refund.payment_id == payment.id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
         if not refund:
             raise ValueError("Refund not found")
 
-        # Ensure the gateway refund ID hasn't changed.
         if (
             refund.provider_refund_id
             and refund.provider_refund_id != gateway_refund_id
@@ -354,36 +651,521 @@ def submit_refund_to_razorpay(
 
         refund.provider_refund_id = gateway_refund_id
 
-        # Never overwrite a terminal state established by a webhook.
-        if refund.status not in {"processed", "failed"}:
-
-            prev_refund_status = refund.status
-            refund.status = gateway_status
-            if prev_refund_status != "processed" and gateway_status == "processed":
-                refunds_processed_total.inc()
-
+        # Never overwrite a terminal state established concurrently by a webhook.
+        if refund.status == "processed":
+            finalize_processed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=None,
+            )
+        elif refund.status == "failed":
+            handle_failed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=None,
+            )
+        elif gateway_status == "processed":
+            finalize_processed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=gateway_response,
+            )
+        elif gateway_status == "failed":
+            handle_failed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=gateway_response,
+            )
+        else:
+            refund.status = (
+                "processing"
+                if require_marketplace and gateway_status == "pending"
+                else gateway_status
+            )
             refund.speed_requested = gateway_response.get(
                 "speed_requested",
                 refund.speed_requested,
             )
-
-            refund.speed_processed = gateway_response.get(
-                "speed_processed"
+            refund.speed_processed = gateway_response.get("speed_processed")
+            refund.gateway_response = {
+                "id": gateway_refund_id,
+                "status": gateway_status,
+                "amount": gateway_response.get("amount"),
+                "currency": gateway_response.get("currency"),
+                "payment_id": gateway_response.get("payment_id"),
+                "speed_requested": gateway_response.get("speed_requested"),
+                "speed_processed": gateway_response.get("speed_processed"),
+            }
+            _recalculate_after_refund_change(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
             )
 
-        refund.gateway_response = {
-            "id": gateway_refund_id,
-            "status": gateway_response.get("status"),
-            "amount": gateway_response.get("amount"),
-            "currency": gateway_response.get("currency"),
-            "payment_id": gateway_response.get("payment_id"),
-            "speed_requested": gateway_response.get("speed_requested"),
-            "speed_processed": gateway_response.get("speed_processed"),
-        }
+        db.commit()
+        db.refresh(refund)
 
-        # Recalculate associated payment and order.
-        recalculate_payment_refund_status(db, payment)
-        recalculate_order_payment_status(db, order)
+        return refund
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _submit_refund_core(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    business_id: uuid.UUID | None,
+    require_marketplace: bool = False,
+    preserve_processing_on_timeout: bool = False,
+) -> Refund:
+    # --------------------------------------------------
+    # 1. Read identifiers without acquiring locks.
+    # --------------------------------------------------
+    hint_stmt = (
+        select(
+            Refund.id,
+            Refund.payment_id,
+            Refund.return_id,
+            Refund.is_orphaned_capture_refund,
+            Payment.order_id,
+            Order.business_id.label("order_business_id"),
+        )
+        .join(Payment, Refund.payment_id == Payment.id)
+        .join(Order, Order.id == Payment.order_id)
+        .where(Refund.id == refund_id)
+    )
+    if business_id is not None:
+        hint_stmt = hint_stmt.where(Payment.business_id == business_id)
+
+    refund_hint = db.execute(hint_stmt).one_or_none()
+    if not refund_hint:
+        raise ValueError("Refund not found")
+
+    if require_marketplace:
+        if refund_hint.order_business_id is not None or refund_hint.is_orphaned_capture_refund:
+            raise ValueError("Only marketplace refunds are supported here")
+
+    payment_id = refund_hint.payment_id
+    order_id = refund_hint.order_id
+    return_id = refund_hint.return_id
+
+    db.rollback()
+
+    # --------------------------------------------------
+    # 2. Lock records in canonical order and commit 'processing'
+    #    strictly from 'pending' before any external gateway call.
+    # --------------------------------------------------
+    try:
+        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            business_id=business_id,
+        )
+
+        if not order:
+            raise ValueError("Associated order not found")
+        if require_marketplace and order.business_id is not None:
+            raise ValueError("Only marketplace refunds are supported here")
+        if not payment:
+            raise ValueError("Associated payment not found")
+        if not refund:
+            raise ValueError("Refund not found")
+        if require_marketplace and refund.is_orphaned_capture_refund:
+            raise ValueError("Orphaned capture refunds cannot be submitted here")
+
+        if refund.provider != "razorpay":
+            raise ValueError("Unsupported refund provider")
+
+        if refund.status != "pending":
+            raise ValueError("Only pending refunds can be submitted")
+
+        if refund.provider_refund_id is not None:
+            raise ValueError(
+                "Refund already has a gateway refund ID; synchronize or reconcile instead"
+            )
+
+        if not payment.provider_payment_id:
+            raise ValueError("Gateway payment ID is missing")
+
+        refund.status = "processing"
+
+        gateway_payment_id = payment.provider_payment_id
+        expected_currency = payment.currency
+        amount_in_paise = int(
+            (Decimal(str(refund.amount)) * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+        refund_number = refund.refund_number
+        refund_speed = refund.speed_requested
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _dispatch_razorpay_refund_and_converge(
+        db,
+        refund_id=refund_id,
+        order_id=order_id,
+        return_id=return_id,
+        payment_id=payment_id,
+        business_id=business_id,
+        gateway_payment_id=gateway_payment_id,
+        expected_currency=expected_currency,
+        amount_in_paise=amount_in_paise,
+        refund_number=refund_number,
+        speed_requested=refund_speed,
+        require_marketplace=require_marketplace,
+        preserve_processing_on_timeout=preserve_processing_on_timeout,
+    )
+
+
+def submit_refund_to_razorpay(
+    db: Session,
+    business_id: uuid.UUID,
+    refund_id: uuid.UUID,
+) -> Refund:
+    return _submit_refund_core(
+        db,
+        refund_id=refund_id,
+        business_id=business_id,
+        require_marketplace=False,
+        preserve_processing_on_timeout=False,
+    )
+
+
+def _sync_missing_marketplace_refund_id(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    order_id: uuid.UUID,
+    return_id: uuid.UUID | None,
+    payment_id: uuid.UUID,
+    hint_provider_payment_id: str | None,
+    hint_refund_number: str,
+) -> Refund:
+    """
+    Safely recover and synchronize a marketplace 'processing' refund whose
+    provider_refund_id is NULL (e.g. after timeout or process crash) using
+    exact receipt matching without ever resubmitting create_razorpay_refund.
+    """
+    if not hint_provider_payment_id:
+        raise ValueError("Gateway payment ID is missing")
+
+    db.rollback()
+
+    gateway_refunds = fetch_razorpay_payment_refunds(hint_provider_payment_id)
+    matched = match_razorpay_refund_by_receipt(
+        gateway_refunds,
+        refund_number=hint_refund_number,
+        provider_payment_id=hint_provider_payment_id,
+    )
+
+    gateway_refund_id: str | None = None
+    gateway_status: str | None = None
+    if matched is not None:
+        gateway_refund_id = matched.get("id")
+        gateway_status = matched.get("status")
+        if not gateway_refund_id:
+            raise ValueError("Gateway refund ID is missing")
+        if gateway_status not in {"pending", "processed", "failed"}:
+            raise ValueError("Unknown refund status from gateway")
+
+    try:
+        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            business_id=None,
+        )
+
+        if not order:
+            raise ValueError("Associated order not found")
+        if order.business_id is not None:
+            raise ValueError("Only marketplace refunds are supported here")
+        if not payment:
+            raise ValueError("Associated payment not found")
+        if not refund:
+            raise ValueError("Refund not found")
+        if refund.is_orphaned_capture_refund:
+            raise ValueError("Only marketplace refunds are supported here")
+
+        if matched is None:
+            if refund.status == "processed":
+                finalize_processed_refund(
+                    db,
+                    order=order,
+                    seller_orders=seller_orders,
+                    payment=payment,
+                    refund=refund,
+                    gateway_payload=None,
+                )
+            elif refund.status == "failed":
+                handle_failed_refund(
+                    db,
+                    order=order,
+                    seller_orders=seller_orders,
+                    payment=payment,
+                    refund=refund,
+                    gateway_payload=None,
+                )
+            db.commit()
+            db.refresh(refund)
+            return refund
+
+        if (matched.get("receipt") or "").strip().upper() != refund.refund_number.strip().upper():
+            raise ValueError("Gateway refund receipt mismatch")
+        if matched.get("payment_id") != payment.provider_payment_id:
+            raise ValueError("Gateway payment does not match internal payment")
+        expected_paise = int(
+            (Decimal(str(refund.amount)) * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+        if int(matched.get("amount", -1)) != expected_paise:
+            raise ValueError("Refund amount mismatch")
+        if matched.get("currency") != refund.currency:
+            raise ValueError("Refund currency mismatch")
+
+        if refund.provider_refund_id and refund.provider_refund_id != gateway_refund_id:
+            raise ValueError("Refund reference changed")
+
+        refund.provider_refund_id = gateway_refund_id
+
+        if refund.status in {"processed", "failed"} and refund.status != gateway_status:
+            raise ValueError(
+                "Refund has already reached a different terminal status"
+            )
+
+        if gateway_status == "processed":
+            finalize_processed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=matched,
+            )
+        elif gateway_status == "failed":
+            handle_failed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=matched,
+            )
+        else:
+            refund.status = "processing"
+            refund.speed_requested = matched.get("speed_requested", refund.speed_requested)
+            refund.speed_processed = matched.get("speed_processed")
+            refund.gateway_response = matched
+            _recalculate_after_refund_change(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+            )
+
+        db.commit()
+        db.refresh(refund)
+        return refund
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _sync_refund_status_core(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    business_id: uuid.UUID | None,
+    require_marketplace: bool = False,
+) -> Refund:
+    # --------------------------------------------------
+    # 1. Read identifiers without acquiring row locks.
+    # --------------------------------------------------
+    hint_stmt = (
+        select(
+            Refund.id,
+            Refund.payment_id,
+            Refund.provider_refund_id,
+            Refund.refund_number,
+            Refund.status,
+            Refund.return_id,
+            Refund.is_orphaned_capture_refund,
+            Payment.order_id,
+            Payment.provider_payment_id,
+            Order.business_id.label("order_business_id"),
+        )
+        .join(Payment, Refund.payment_id == Payment.id)
+        .join(Order, Order.id == Payment.order_id)
+        .where(Refund.id == refund_id)
+    )
+    if business_id is not None:
+        hint_stmt = hint_stmt.where(Payment.business_id == business_id)
+
+    refund_hint = db.execute(hint_stmt).one_or_none()
+    if not refund_hint:
+        raise ValueError("Refund not found")
+
+    if require_marketplace:
+        if refund_hint.order_business_id is not None or refund_hint.is_orphaned_capture_refund:
+            raise ValueError("Only marketplace refunds are supported here")
+
+    gateway_refund_id = refund_hint.provider_refund_id
+    if not gateway_refund_id:
+        if require_marketplace:
+            if refund_hint.status == "processing":
+                return _sync_missing_marketplace_refund_id(
+                    db,
+                    refund_id=refund_hint.id,
+                    order_id=refund_hint.order_id,
+                    return_id=refund_hint.return_id,
+                    payment_id=refund_hint.payment_id,
+                    hint_provider_payment_id=refund_hint.provider_payment_id,
+                    hint_refund_number=refund_hint.refund_number,
+                )
+            raise ValueError(
+                "Only processing marketplace refunds without a gateway refund ID can be recovered via sync"
+            )
+        raise ValueError("Razorpay refund ID is missing")
+
+    payment_id = refund_hint.payment_id
+    order_id = refund_hint.order_id
+    return_id = refund_hint.return_id
+
+    # End the read transaction before external Razorpay network I/O.
+    db.rollback()
+
+    # --------------------------------------------------
+    # 2. Fetch refund status outside DB locks/transactions.
+    # --------------------------------------------------
+    gateway_response = fetch_razorpay_refund(gateway_refund_id)
+
+    if gateway_response.get("id") != gateway_refund_id:
+        raise ValueError("Gateway refund ID mismatch")
+
+    if not gateway_response.get("payment_id"):
+        raise ValueError("Gateway payment ID is missing")
+
+    gateway_status = gateway_response.get("status")
+    if gateway_status not in {"pending", "processed", "failed"}:
+        raise ValueError("Unknown refund status from gateway")
+
+    try:
+        # --------------------------------------------------
+        # 3. Acquire canonical locks and revalidate live DB state.
+        # --------------------------------------------------
+        order, seller_orders, _, payment, refund = _lock_refund_hierarchy(
+            db,
+            order_id=order_id,
+            return_id=return_id,
+            payment_id=payment_id,
+            refund_id=refund_id,
+            business_id=business_id,
+        )
+
+        if not order:
+            raise ValueError("Associated order not found")
+        if require_marketplace and order.business_id is not None:
+            raise ValueError("Only marketplace refunds are supported here")
+        if not payment:
+            raise ValueError("Associated payment not found")
+        if not refund:
+            raise ValueError("Refund not found")
+
+        if refund.provider_refund_id != gateway_refund_id:
+            raise ValueError("Refund reference changed")
+
+        if payment.order_id != order.id:
+            raise ValueError("Payment order mismatch")
+
+        if gateway_response.get("payment_id") != payment.provider_payment_id:
+            raise ValueError("Gateway payment does not match internal payment")
+
+        if int(gateway_response.get("amount", -1)) != int(
+            (Decimal(str(refund.amount)) * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        ):
+            raise ValueError("Refund amount mismatch")
+
+        if gateway_response.get("currency") != refund.currency:
+            raise ValueError("Refund currency mismatch")
+
+        if refund.status in {"processed", "failed"} and refund.status != gateway_status:
+            raise ValueError(
+                "Refund has already reached a different terminal status"
+            )
+
+        if gateway_status == "processed":
+            finalize_processed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=gateway_response,
+            )
+        elif gateway_status == "failed":
+            handle_failed_refund(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+                refund=refund,
+                gateway_payload=gateway_response,
+            )
+        else:
+            refund.status = (
+                "processing"
+                if require_marketplace and gateway_status == "pending"
+                else gateway_status
+            )
+            refund.speed_requested = gateway_response.get(
+                "speed_requested",
+                refund.speed_requested,
+            )
+            refund.speed_processed = gateway_response.get("speed_processed")
+            refund.gateway_response = {
+                "id": gateway_response.get("id"),
+                "status": gateway_status,
+                "amount": gateway_response.get("amount"),
+                "currency": gateway_response.get("currency"),
+                "payment_id": gateway_response.get("payment_id"),
+                "speed_requested": gateway_response.get("speed_requested"),
+                "speed_processed": gateway_response.get("speed_processed"),
+                "acquirer_data": gateway_response.get("acquirer_data"),
+            }
+            _recalculate_after_refund_change(
+                db,
+                order=order,
+                seller_orders=seller_orders,
+                payment=payment,
+            )
 
         db.commit()
         db.refresh(refund)
@@ -400,199 +1182,12 @@ def sync_refund_status(
     business_id: uuid.UUID,
     refund_id: uuid.UUID,
 ) -> Refund:
-
-    # --------------------------------------------------
-    # 1. Read identifiers without acquiring row locks.
-    # --------------------------------------------------
-
-    refund_hint = db.execute(
-        select(
-            Refund.id,
-            Refund.payment_id,
-            Refund.provider_refund_id,
-            Payment.order_id,
-        )
-        .join(Payment, Refund.payment_id == Payment.id)
-        .where(
-            Refund.id == refund_id,
-            Payment.business_id == business_id,
-        )
-    ).one_or_none()
-
-    if not refund_hint:
-        raise ValueError("Refund not found")
-
-    gateway_refund_id = refund_hint.provider_refund_id
-
-    if not gateway_refund_id:
-        raise ValueError("Razorpay refund ID is missing")
-
-    payment_id = refund_hint.payment_id
-    order_id = refund_hint.order_id
-
-    # End the read transaction before making the API request.
-    db.rollback()
-
-    # --------------------------------------------------
-    # 2. Fetch refund status outside the DB transaction.
-    # --------------------------------------------------
-
-    gateway_response = fetch_razorpay_refund(
-        gateway_refund_id
+    return _sync_refund_status_core(
+        db,
+        refund_id=refund_id,
+        business_id=business_id,
+        require_marketplace=False,
     )
-
-    if gateway_response.get("id") != gateway_refund_id:
-        raise ValueError("Gateway refund ID mismatch")
-
-    if not gateway_response.get("payment_id"):
-        raise ValueError("Gateway payment ID is missing")
-
-    gateway_status = gateway_response.get("status")
-
-    if gateway_status not in {"pending", "processed", "failed"}:
-        raise ValueError("Unknown refund status from gateway")
-
-    try:
-        # --------------------------------------------------
-        # 3. Acquire locks in standard order:
-        # Order -> Payment -> Refund
-        # --------------------------------------------------
-
-        order = db.execute(
-            select(Order)
-            .where(
-                Order.id == order_id,
-                Order.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not order:
-            raise ValueError("Associated order not found")
-
-        payment = db.execute(
-            select(Payment)
-            .where(
-                Payment.id == payment_id,
-                Payment.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not payment:
-            raise ValueError("Associated payment not found")
-
-        refund = db.execute(
-            select(Refund)
-            .where(
-                Refund.id == refund_id,
-                Refund.payment_id == payment.id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-
-        if not refund:
-            raise ValueError("Refund not found")
-
-        # --------------------------------------------------
-        # 4. Revalidate gateway response against locked data.
-        # --------------------------------------------------
-
-        if refund.provider_refund_id != gateway_refund_id:
-            raise ValueError("Refund reference changed")
-
-        if payment.order_id != order.id:
-            raise ValueError("Payment order mismatch")
-
-        if gateway_response.get("payment_id") != payment.provider_payment_id:
-            raise ValueError("Gateway payment does not match internal payment")
-
-        if int(gateway_response.get("amount", -1)) != int(
-            refund.amount * 100
-        ):
-            raise ValueError("Refund amount mismatch")
-
-        if gateway_response.get("currency") != refund.currency:
-            raise ValueError("Refund currency mismatch")
-
-        # --------------------------------------------------
-        # 5. Protect terminal refund states.
-        # --------------------------------------------------
-
-        if refund.status in {"processed", "failed"}:
-            if refund.status != gateway_status:
-                raise ValueError(
-                    "Refund has already reached a different terminal status"
-                )
-
-        prev_refund_status = refund.status
-        refund.status = gateway_status
-        if prev_refund_status != "processed" and gateway_status == "processed":
-            refunds_processed_total.inc()
-
-        refund.speed_requested = gateway_response.get(
-            "speed_requested",
-            refund.speed_requested,
-        )
-
-        refund.speed_processed = gateway_response.get(
-            "speed_processed"
-        )
-
-        refund.gateway_response = {
-            "id": gateway_response.get("id"),
-            "status": gateway_status,
-            "amount": gateway_response.get("amount"),
-            "currency": gateway_response.get("currency"),
-            "payment_id": gateway_response.get("payment_id"),
-            "speed_requested": gateway_response.get("speed_requested"),
-            "speed_processed": gateway_response.get("speed_processed"),
-            "acquirer_data": gateway_response.get("acquirer_data"),
-        }
-
-        # --------------------------------------------------
-        # 6. Recalculate payment status.
-        # --------------------------------------------------
-
-        db.flush()
-
-        processed_amount = db.execute(
-            select(
-                func.coalesce(
-                    func.sum(Refund.amount),
-                    0,
-                )
-            ).where(
-                Refund.payment_id == payment.id,
-                Refund.status == "processed",
-            )
-        ).scalar_one()
-
-        processed_amount = Decimal(str(processed_amount))
-
-        if processed_amount == Decimal(str(payment.amount)):
-            payment.status = "refunded"
-
-        elif processed_amount > 0:
-            payment.status = "partially_refunded"
-
-        else:
-            payment.status = "captured"
-
-        # --------------------------------------------------
-        # 7. Recalculate order payment status.
-        # --------------------------------------------------
-
-        recalculate_order_payment_status(db, order)
-
-        db.commit()
-        db.refresh(refund)
-
-        return refund
-
-    except Exception:
-        db.rollback()
-        raise
     
     
 def initiate_return_refund(
@@ -605,49 +1200,42 @@ def initiate_return_refund(
     refund_ids = []
 
     try:
-        # 1. Find the return and lock its order.
-        return_request = db.execute(
-            select(Return).where(
+        # 1. Read return identifiers without locking.
+        ret_hint = db.execute(
+            select(Return.id, Return.order_id).where(
                 Return.id == return_id,
                 Return.business_id == business_id,
             )
-        ).scalar_one_or_none()
+        ).one_or_none()
 
-        if not return_request:
+        if not ret_hint:
             raise ValueError("Return request not found")
 
-        order = db.execute(
-            select(Order)
-            .where(
-                Order.id == return_request.order_id,
-                Order.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
+        # 2. Lock in canonical order: Order -> SellerOrder (id ASC) -> Return (id ASC).
+        order, _, return_request, _, _ = _lock_refund_hierarchy(
+            db,
+            order_id=ret_hint.order_id,
+            return_id=return_id,
+            business_id=business_id,
+        )
 
         if not order:
             raise ValueError("Order not found")
 
-        # 2. Lock the return.
-        return_request = db.execute(
-            select(Return)
-            .where(
-                Return.id == return_id,
-                Return.business_id == business_id,
-            )
-            .with_for_update()
-        ).scalar_one()
+        if not return_request:
+            raise ValueError("Return request not found")
 
         if return_request.status != "completed":
             raise ValueError(
                 "Refunds can only be initiated for completed returns"
             )
 
-        # 3. Prevent duplicate refund creation.
+        # 3. Prevent duplicate refund creation (locking existing Refund rows in ID ASC order).
         existing_refunds = db.execute(
-            select(Refund.id).where(
-                Refund.return_id == return_id
-            )
+            select(Refund.id)
+            .where(Refund.return_id == return_id)
+            .order_by(Refund.id.asc())
+            .with_for_update()
         ).scalars().all()
 
         if existing_refunds:
@@ -682,7 +1270,7 @@ def initiate_return_refund(
         if refund_amount <= 0:
             raise ValueError("No refundable amount found")
 
-        # 5. Lock eligible payments in a consistent order.
+        # 5. Lock eligible payments in canonical ascending order.
         payments = db.execute(
             select(Payment)
             .where(
@@ -693,13 +1281,22 @@ def initiate_return_refund(
                     REFUNDABLE_PAYMENT_STATUSES
                 ),
             )
-            .order_by(Payment.id)
+            .order_by(Payment.id.asc())
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalars().all()
 
         remaining_amount = refund_amount
 
-        # 6. Allocate the refund across available payment balances.
+        # 6. Lock any existing payment refunds in ascending ID order & allocate.
+        if payments:
+            db.execute(
+                select(Refund.id)
+                .where(Refund.payment_id.in_([p.id for p in payments]))
+                .order_by(Refund.id.asc())
+                .with_for_update()
+            ).scalars().all()
+
         for payment in payments:
 
             if remaining_amount <= 0:
@@ -713,6 +1310,7 @@ def initiate_return_refund(
                     )
                 ).where(
                     Refund.payment_id == payment.id,
+                    Refund.is_orphaned_capture_refund.is_(False),
                     Refund.status.in_(
                         ACTIVE_REFUND_STATUSES | {"processed"}
                     ),
@@ -813,5 +1411,937 @@ def get_business_refunds(
     stmt = apply_sorting(
         stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order
     )
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)
+
+
+# ---------------------------------------------------------------------------
+# Marketplace Eligibility & Admin Refund Creation / Submission / Sync
+# ---------------------------------------------------------------------------
+
+
+def _get_refundable_marketplace_payments(
+    db: Session,
+    *,
+    order: Order,
+    currency: str,
+    lock: bool,
+) -> list[Payment]:
+    stmt = (
+        select(Payment)
+        .where(
+            Payment.order_id == order.id,
+            Payment.business_id.is_(None),
+            Payment.provider == "razorpay",
+            Payment.status.in_(REFUNDABLE_PAYMENT_STATUSES),
+        )
+        .order_by(Payment.id.asc())
+    )
+    if lock:
+        stmt = stmt.execution_options(populate_existing=True).with_for_update()
+    payments = db.execute(stmt).scalars().all()
+    norm_currency = currency.strip().upper()
+    for p in payments:
+        if p.currency.strip().upper() != norm_currency:
+            raise ValueError(
+                f"Currency mismatch between Order/SellerOrder ({norm_currency}) and Payment ({p.currency})"
+            )
+    return payments
+
+
+def _lock_order_refund_rows(db: Session, *, order_id: uuid.UUID) -> list[Refund]:
+    return (
+        db.execute(
+            select(Refund)
+            .where(
+                Refund.order_id == order_id,
+                Refund.is_orphaned_capture_refund.is_(False),
+            )
+            .order_by(Refund.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _compute_payment_refundable_balances(
+    db: Session,
+    *,
+    payments: list[Payment],
+) -> tuple[Decimal, list[tuple[Payment, Decimal]]]:
+    eligible_balances: list[tuple[Payment, Decimal]] = []
+    total_balance = Decimal("0.00")
+    for payment in payments:
+        if not payment.provider_payment_id:
+            continue
+        reserved_raw = db.execute(
+            select(func.coalesce(func.sum(Refund.amount), 0)).where(
+                Refund.payment_id == payment.id,
+                Refund.is_orphaned_capture_refund.is_(False),
+                Refund.status.in_(ACTIVE_REFUND_STATUSES | {"processed"}),
+            )
+        ).scalar_one()
+        reserved = Decimal(str(reserved_raw)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        rem = max(
+            Decimal("0.00"),
+            Decimal(str(payment.amount)).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+            - reserved,
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+        eligible_balances.append((payment, rem))
+        total_balance += rem
+    return total_balance.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP), eligible_balances
+
+
+def _calculate_marketplace_return_refund_eligibility_locked(
+    db: Session,
+    *,
+    return_request: Return,
+    order: Order,
+    seller_order: SellerOrder,
+    payments: list[Payment],
+) -> dict:
+    if order.business_id is not None:
+        raise ValueError("Legacy single-business orders must use legacy return refund service")
+    if return_request.seller_order_id is None or return_request.seller_order_id != seller_order.id:
+        raise ValueError("Return must belong to the specified SellerOrder")
+    if seller_order.marketplace_order_id != order.id:
+        raise ValueError("SellerOrder does not belong to parent Order")
+    if seller_order.business_id != return_request.business_id:
+        raise ValueError("Return business does not match SellerOrder seller")
+    if return_request.status != "completed":
+        raise ValueError("Refunds can only be initiated for completed returns")
+
+    order_curr = (order.currency or "").strip().upper()
+    so_curr = (seller_order.currency or "").strip().upper()
+    if order_curr != so_curr or len(so_curr) != 3:
+        raise ValueError(
+            f"Currency mismatch between Order ({order.currency}) and SellerOrder ({seller_order.currency})"
+        )
+
+    return_items = db.execute(
+        select(ReturnItem, OrderItem, Shipment)
+        .join(ShipmentItem, ShipmentItem.id == ReturnItem.shipment_item_id)
+        .join(Shipment, Shipment.id == ShipmentItem.shipment_id)
+        .join(OrderItem, OrderItem.id == ShipmentItem.order_item_id)
+        .where(ReturnItem.return_id == return_request.id)
+        .order_by(ReturnItem.id.asc())
+    ).all()
+    if not return_items:
+        raise ValueError("Return contains no items to refund")
+
+    raw_merchandise_value = Decimal("0.00")
+    this_return_units = 0
+    for return_item, order_item, shipment in return_items:
+        if order_item.seller_order_id != seller_order.id or shipment.seller_order_id != seller_order.id:
+            raise ValueError("Return item does not belong to this SellerOrder")
+        raw_merchandise_value += Decimal(str(order_item.unit_price)) * return_item.quantity
+        this_return_units += return_item.quantity
+    raw_merchandise_value = raw_merchandise_value.quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+
+    so_subtotal = Decimal(str(seller_order.subtotal)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    so_discount = Decimal(str(seller_order.discount_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    so_total = Decimal(str(seller_order.total_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    commissionable_base = max(Decimal("0.00"), so_subtotal - so_discount).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+
+    total_so_units = int(
+        db.execute(
+            select(func.coalesce(func.sum(OrderItem.quantity), 0)).where(
+                OrderItem.seller_order_id == seller_order.id
+            )
+        ).scalar_one()
+    )
+
+    # Prior returns on the same SellerOrder that already have active or processed return refunds.
+    other_return_refund_exists = exists(
+        select(Refund.id).where(
+            Refund.return_id == Return.id,
+            Refund.is_orphaned_capture_refund.is_(False),
+            Refund.status.in_(ACTIVE_REFUND_STATUSES | {"processed"}),
+        )
+    )
+    prior_return_rows = db.execute(
+        select(
+            Return.id,
+            ReturnItem.quantity,
+            OrderItem.unit_price,
+        )
+        .join(ReturnItem, ReturnItem.return_id == Return.id)
+        .join(ShipmentItem, ShipmentItem.id == ReturnItem.shipment_item_id)
+        .join(OrderItem, OrderItem.id == ShipmentItem.order_item_id)
+        .where(
+            Return.seller_order_id == seller_order.id,
+            Return.id != return_request.id,
+            other_return_refund_exists,
+        )
+    ).all()
+
+    prior_vals_by_return: dict[uuid.UUID, Decimal] = {}
+    prior_refunded_units = 0
+    for r_id, qty, unit_price in prior_return_rows:
+        qty_int = int(qty)
+        prior_refunded_units += qty_int
+        prior_vals_by_return[r_id] = (
+            prior_vals_by_return.get(r_id, Decimal("0.00"))
+            + Decimal(str(unit_price)) * qty_int
+        )
+
+    if so_subtotal <= Decimal("0.00") or commissionable_base <= Decimal("0.00"):
+        return_specific_cap = Decimal("0.00")
+    elif so_discount == Decimal("0.00"):
+        return_specific_cap = raw_merchandise_value
+    else:
+        prior_nominal_net_total = Decimal("0.00")
+        for r_raw in prior_vals_by_return.values():
+            r_quant = r_raw.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+            prior_nominal_net_total += (
+                r_quant * commissionable_base / so_subtotal
+            ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+        is_final_merchandise_return = (
+            total_so_units > 0 and (prior_refunded_units + this_return_units) >= total_so_units
+        )
+        if is_final_merchandise_return:
+            return_specific_cap = max(
+                Decimal("0.00"), commissionable_base - prior_nominal_net_total
+            ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+        else:
+            return_specific_cap = (
+                raw_merchandise_value * commissionable_base / so_subtotal
+            ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+        return_specific_cap = min(
+            return_specific_cap, raw_merchandise_value, commissionable_base
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    reserved_so_raw = db.execute(
+        select(
+            func.coalesce(func.sum(Refund.amount), 0),
+            func.coalesce(
+                func.sum(func.coalesce(Refund.commissionable_refund_amount, Refund.amount)),
+                0,
+            ),
+        ).where(
+            Refund.seller_order_id == seller_order.id,
+            Refund.is_orphaned_capture_refund.is_(False),
+            Refund.status.in_(ACTIVE_REFUND_STATUSES | {"processed"}),
+        )
+    ).one()
+    reserved_so_total = Decimal(str(reserved_so_raw[0])).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    reserved_so_merch = Decimal(str(reserved_so_raw[1])).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+
+    seller_order_total_remaining = max(
+        Decimal("0.00"), so_total - reserved_so_total
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    seller_order_merchandise_remaining = max(
+        Decimal("0.00"), commissionable_base - reserved_so_merch
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    # Ordinary merchandise returns exclude shipping.
+    seller_order_refundable_balance = min(
+        seller_order_total_remaining, seller_order_merchandise_remaining
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    payment_refundable_balance, _ = _compute_payment_refundable_balances(
+        db, payments=payments
+    )
+
+    existing_for_return = db.execute(
+        select(Refund.id)
+        .where(
+            Refund.return_id == return_request.id,
+            Refund.is_orphaned_capture_refund.is_(False),
+            Refund.status.in_(ACTIVE_REFUND_STATUSES | {"processed"}),
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    has_existing = existing_for_return is not None
+
+    max_refundable = (
+        Decimal("0.00")
+        if has_existing
+        else min(
+            return_specific_cap,
+            seller_order_refundable_balance,
+            payment_refundable_balance,
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    )
+
+    return {
+        "order_id": order.id,
+        "seller_order_id": seller_order.id,
+        "return_id": return_request.id,
+        "currency": so_curr,
+        "raw_merchandise_value": raw_merchandise_value,
+        "commissionable_base": commissionable_base,
+        "return_specific_cap": return_specific_cap,
+        "seller_order_total_remaining": seller_order_total_remaining,
+        "seller_order_merchandise_remaining": seller_order_merchandise_remaining,
+        "seller_order_refundable_balance": seller_order_refundable_balance,
+        "payment_refundable_balance": payment_refundable_balance,
+        "max_refundable_amount": max_refundable,
+        "has_active_or_processed_refund": has_existing,
+        "shipping_excluded": True,
+    }
+
+
+def calculate_marketplace_return_refund_eligibility(
+    db: Session,
+    *,
+    return_id: uuid.UUID | None = None,
+    return_request: Return | None = None,
+    order: Order | None = None,
+    seller_order: SellerOrder | None = None,
+    payments: list[Payment] | None = None,
+) -> dict:
+    """
+    Calculate server-side Decimal eligibility caps for a completed marketplace Return.
+    Excludes shipping and accounts for proportional discounts and final remainder adjustments.
+    """
+    if return_request is None:
+        if return_id is None:
+            raise ValueError("return_id or return_request is required")
+        return_request = db.get(Return, return_id)
+        if return_request is None:
+            raise ValueError("Return request not found")
+
+    if order is None:
+        order = db.get(Order, return_request.order_id)
+        if order is None:
+            raise ValueError("Order not found")
+
+    if seller_order is None:
+        if return_request.seller_order_id is None:
+            raise ValueError("Return is not associated with a SellerOrder")
+        seller_order = db.get(SellerOrder, return_request.seller_order_id)
+        if seller_order is None:
+            raise ValueError("SellerOrder not found")
+
+    if payments is None:
+        payments = _get_refundable_marketplace_payments(
+            db, order=order, currency=seller_order.currency, lock=False
+        )
+
+    return _calculate_marketplace_return_refund_eligibility_locked(
+        db,
+        return_request=return_request,
+        order=order,
+        seller_order=seller_order,
+        payments=payments,
+    )
+
+
+def initiate_marketplace_return_refund(
+    db: Session,
+    *,
+    return_id: uuid.UUID,
+    actor_user: User,
+    override_amount: Decimal | None = None,
+    override_reason: str | None = None,
+    reason: str | None = None,
+    speed_requested: str = "normal",
+) -> Refund:
+    """
+    Admin-only creation and gateway submission of a marketplace return refund.
+
+    Follows canonical lock order (Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC) -> Refund (id ASC)),
+    commits Refund(status='processing') to durably reserve balance before calling Razorpay,
+    executes the gateway call outside all DB locks, and leaves ambiguous timeouts in 'processing'.
+    """
+    _require_marketplace_admin(actor_user)
+    if speed_requested not in {"normal", "optimum"}:
+        raise ValueError("speed_requested must be 'normal' or 'optimum'")
+
+    norm_override_reason = (override_reason or "").strip() if override_reason is not None else ""
+    quant_override: Decimal | None = None
+    if override_amount is not None:
+        quant_override = _require_decimal(override_amount, "override_amount").quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        if quant_override <= Decimal("0.00"):
+            raise ValueError("override_amount must be positive")
+        if not norm_override_reason:
+            raise ValueError(
+                "A non-empty override_reason is required when overriding refund amount"
+            )
+
+    # 1. Lock-free scalar lookup.
+    ret_hint = db.execute(
+        select(
+            Return.id,
+            Return.order_id,
+            Return.seller_order_id,
+            Order.business_id.label("order_business_id"),
+        )
+        .join(Order, Order.id == Return.order_id)
+        .where(Return.id == return_id)
+    ).one_or_none()
+    if ret_hint is None:
+        raise ValueError("Return request not found")
+    if ret_hint.order_business_id is not None:
+        raise ValueError("Legacy single-business returns must use legacy return refund endpoint")
+    if ret_hint.seller_order_id is None:
+        raise ValueError("Return must belong to a SellerOrder")
+
+    hint_order_id = ret_hint.order_id
+    hint_so_id = ret_hint.seller_order_id
+    db.rollback()
+
+    # 2. Canonical lock reservation transaction (TX1).
+    try:
+        order, seller_orders, return_request, _, _ = _lock_refund_hierarchy(
+            db,
+            order_id=hint_order_id,
+            return_id=return_id,
+        )
+        if not order:
+            raise ValueError("Order not found")
+        if order.business_id is not None:
+            raise ValueError("Legacy single-business returns must use legacy return refund endpoint")
+        if not return_request:
+            raise ValueError("Return request not found")
+        if return_request.status != "completed":
+            raise ValueError("Refunds can only be initiated for completed returns")
+
+        seller_order = next((so for so in seller_orders if so.id == hint_so_id), None)
+        if seller_order is None:
+            raise ValueError("SellerOrder not found")
+
+        if order.payment_status != "paid":
+            raise ValueError("Only paid marketplace orders can be refunded")
+
+        payments = _get_refundable_marketplace_payments(
+            db, order=order, currency=seller_order.currency, lock=True
+        )
+        _lock_order_refund_rows(db, order_id=order.id)
+
+        eligibility = _calculate_marketplace_return_refund_eligibility_locked(
+            db,
+            return_request=return_request,
+            order=order,
+            seller_order=seller_order,
+            payments=payments,
+        )
+        if eligibility["has_active_or_processed_refund"]:
+            raise ValueError("Refund already initiated or processed for this return")
+
+        if eligibility["return_specific_cap"] <= Decimal("0.00"):
+            raise ValueError("No eligible return refund balance found")
+
+        if quant_override is not None:
+            if quant_override > eligibility["return_specific_cap"]:
+                raise ValueError(
+                    "Override amount cannot exceed the eligible return amount "
+                    f"of {eligibility['return_specific_cap']}"
+                )
+            refund_amount = quant_override
+            audit_reason = f"Return {return_request.return_number} override: {norm_override_reason}"
+        else:
+            refund_amount = eligibility["return_specific_cap"]
+            clean_reason = reason.strip() if reason and reason.strip() else None
+            audit_reason = (
+                f"Return {return_request.return_number}: {clean_reason}"
+                if clean_reason
+                else f"Return {return_request.return_number}"
+            )
+
+        if refund_amount > eligibility["payment_refundable_balance"]:
+            raise ValueError(
+                f"Refund amount exceeds Payment refundable balance of "
+                f"{eligibility['payment_refundable_balance']}"
+            )
+        if refund_amount > eligibility["seller_order_refundable_balance"]:
+            raise ValueError(
+                f"Refund amount exceeds SellerOrder refundable balance of "
+                f"{eligibility['seller_order_refundable_balance']}"
+            )
+        if refund_amount > eligibility["return_specific_cap"]:
+            raise ValueError(
+                f"Refund amount exceeds eligible return amount of "
+                f"{eligibility['return_specific_cap']}"
+            )
+
+        _, payment_balances = _compute_payment_refundable_balances(db, payments=payments)
+        target_payment = next(
+            (p for p, bal in payment_balances if bal >= refund_amount),
+            None,
+        )
+        if target_payment is None:
+            raise ValueError("No single captured payment has sufficient refundable balance")
+
+        refund = Refund(
+            payment_id=target_payment.id,
+            order_id=order.id,
+            seller_order_id=seller_order.id,
+            return_id=return_request.id,
+            refund_number=generate_refund_number(),
+            provider=target_payment.provider,
+            provider_payment_id=target_payment.provider_payment_id,
+            amount=refund_amount,
+            commissionable_refund_amount=refund_amount,
+            refund_type="return",
+            is_orphaned_capture_refund=False,
+            currency=target_payment.currency,
+            status="processing",
+            reason=audit_reason[:500],
+            speed_requested=speed_requested,
+            initiated_by_user_id=actor_user.id,
+        )
+        db.add(refund)
+        gateway_payment_id = target_payment.provider_payment_id
+        expected_currency = target_payment.currency
+        payment_id = target_payment.id
+        order_id = order.id
+        resolved_return_id = return_request.id
+        amount_in_paise = int(
+            (Decimal(str(refund_amount)) * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+        refund_number = refund.refund_number
+        db.commit()
+        refund_id = refund.id
+    except Exception:
+        db.rollback()
+        raise
+
+    # 3. Submit to Razorpay once strictly outside DB locks/transactions.
+    return _dispatch_razorpay_refund_and_converge(
+        db,
+        refund_id=refund_id,
+        order_id=order_id,
+        return_id=resolved_return_id,
+        payment_id=payment_id,
+        business_id=None,
+        gateway_payment_id=gateway_payment_id,
+        expected_currency=expected_currency,
+        amount_in_paise=amount_in_paise,
+        refund_number=refund_number,
+        speed_requested=speed_requested,
+        require_marketplace=True,
+        preserve_processing_on_timeout=True,
+    )
+
+
+def initiate_marketplace_seller_order_refund(
+    db: Session,
+    *,
+    seller_order_id: uuid.UUID,
+    actor_user: User,
+    amount: Decimal | None = None,
+    include_shipping: bool = True,
+    reason: str | None = None,
+    speed_requested: str = "normal",
+) -> Refund:
+    """
+    Admin-only cancellation refund for a cancelled marketplace SellerOrder.
+
+    Goodwill / non-cancelled direct SellerOrder refunds are intentionally rejected.
+    """
+    _require_marketplace_admin(actor_user)
+    if speed_requested not in {"normal", "optimum"}:
+        raise ValueError("speed_requested must be 'normal' or 'optimum'")
+
+    quant_amount: Decimal | None = None
+    if amount is not None:
+        quant_amount = _require_decimal(amount, "amount").quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        if quant_amount <= Decimal("0.00"):
+            raise ValueError("Refund amount must be positive")
+
+    # 1. Lock-free scalar hint.
+    so_hint = db.execute(
+        select(
+            SellerOrder.id,
+            SellerOrder.marketplace_order_id,
+            Order.business_id.label("order_business_id"),
+        )
+        .join(Order, Order.id == SellerOrder.marketplace_order_id)
+        .where(SellerOrder.id == seller_order_id)
+    ).one_or_none()
+    if so_hint is None:
+        raise ValueError("SellerOrder not found")
+    if so_hint.order_business_id is not None:
+        raise ValueError("Legacy orders cannot use marketplace cancellation refunds")
+
+    hint_order_id = so_hint.marketplace_order_id
+    db.rollback()
+
+    # 2. Canonical lock reservation transaction (TX1).
+    try:
+        order, seller_orders, _, _, _ = _lock_refund_hierarchy(
+            db,
+            order_id=hint_order_id,
+        )
+        if not order:
+            raise ValueError("Order not found")
+        if order.business_id is not None:
+            raise ValueError("Legacy orders cannot use marketplace cancellation refunds")
+
+        seller_order = next((so for so in seller_orders if so.id == seller_order_id), None)
+        if seller_order is None:
+            raise ValueError("SellerOrder not found")
+
+        if seller_order.status != "cancelled":
+            raise ValueError(
+                "Only cancelled SellerOrders can be refunded directly (goodwill refunds are not supported)"
+            )
+        if order.payment_status != "paid":
+            raise ValueError("Only paid marketplace orders can be refunded")
+
+        payments = _get_refundable_marketplace_payments(
+            db, order=order, currency=seller_order.currency, lock=True
+        )
+        _lock_order_refund_rows(db, order_id=order.id)
+
+        so_subtotal = Decimal(str(seller_order.subtotal)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        so_discount = Decimal(str(seller_order.discount_amount)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        so_total = Decimal(str(seller_order.total_amount)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        commissionable_base = max(Decimal("0.00"), so_subtotal - so_discount).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+
+        reserved_raw = db.execute(
+            select(
+                func.coalesce(func.sum(Refund.amount), 0),
+                func.coalesce(
+                    func.sum(func.coalesce(Refund.commissionable_refund_amount, Refund.amount)),
+                    0,
+                ),
+            ).where(
+                Refund.seller_order_id == seller_order.id,
+                Refund.is_orphaned_capture_refund.is_(False),
+                Refund.status.in_(ACTIVE_REFUND_STATUSES | {"processed"}),
+            )
+        ).one()
+        reserved_so_total = Decimal(str(reserved_raw[0])).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        reserved_so_comm = Decimal(str(reserved_raw[1])).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+
+        remaining_so_total = max(Decimal("0.00"), so_total - reserved_so_total).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        remaining_so_comm = max(Decimal("0.00"), commissionable_base - reserved_so_comm).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        already_refunded_shipping = max(
+            Decimal("0.00"), reserved_so_total - reserved_so_comm
+        )
+        so_shipping_component = max(
+            Decimal("0.00"), so_total - commissionable_base
+        )
+        remaining_so_shipping = max(
+            Decimal("0.00"), so_shipping_component - already_refunded_shipping
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+        max_so_eligible = (
+            remaining_so_comm + remaining_so_shipping
+            if include_shipping
+            else remaining_so_comm
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+        max_so_eligible = min(max_so_eligible, remaining_so_total).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        if max_so_eligible <= Decimal("0.00"):
+            raise ValueError("SellerOrder has no remaining refundable balance")
+
+        payment_refundable_balance, payment_balances = _compute_payment_refundable_balances(
+            db, payments=payments
+        )
+
+        refund_amount = quant_amount if quant_amount is not None else max_so_eligible
+        if refund_amount > max_so_eligible:
+            raise ValueError(
+                f"Refund amount exceeds SellerOrder refundable balance of {max_so_eligible}"
+            )
+        if refund_amount > payment_refundable_balance:
+            raise ValueError(
+                f"Refund amount exceeds Payment refundable balance of {payment_refundable_balance}"
+            )
+
+        # Commission reversal applies strictly to merchandise net of discount (excludes shipping).
+        commissionable_refund_amount = min(refund_amount, remaining_so_comm).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+
+        target_payment = next(
+            (p for p, bal in payment_balances if bal >= refund_amount),
+            None,
+        )
+        if target_payment is None:
+            raise ValueError("No single captured payment has sufficient refundable balance")
+
+        clean_reason = reason.strip() if reason and reason.strip() else None
+        audit_reason = (
+            f"SellerOrder {seller_order.seller_order_number} cancellation: {clean_reason}"
+            if clean_reason
+            else f"SellerOrder {seller_order.seller_order_number} cancellation refund"
+        )
+
+        refund = Refund(
+            payment_id=target_payment.id,
+            order_id=order.id,
+            seller_order_id=seller_order.id,
+            return_id=None,
+            refund_number=generate_refund_number(),
+            provider=target_payment.provider,
+            provider_payment_id=target_payment.provider_payment_id,
+            amount=refund_amount,
+            commissionable_refund_amount=commissionable_refund_amount,
+            refund_type="cancellation",
+            is_orphaned_capture_refund=False,
+            currency=target_payment.currency,
+            status="processing",
+            reason=audit_reason[:500],
+            speed_requested=speed_requested,
+            initiated_by_user_id=actor_user.id,
+        )
+        db.add(refund)
+        gateway_payment_id = target_payment.provider_payment_id
+        expected_currency = target_payment.currency
+        payment_id = target_payment.id
+        order_id = order.id
+        amount_in_paise = int(
+            (Decimal(str(refund_amount)) * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+        refund_number = refund.refund_number
+        db.commit()
+        refund_id = refund.id
+    except Exception:
+        db.rollback()
+        raise
+
+    # 3. Submit to Razorpay once strictly outside DB locks/transactions.
+    return _dispatch_razorpay_refund_and_converge(
+        db,
+        refund_id=refund_id,
+        order_id=order_id,
+        return_id=None,
+        payment_id=payment_id,
+        business_id=None,
+        gateway_payment_id=gateway_payment_id,
+        expected_currency=expected_currency,
+        amount_in_paise=amount_in_paise,
+        refund_number=refund_number,
+        speed_requested=speed_requested,
+        require_marketplace=True,
+        preserve_processing_on_timeout=True,
+    )
+
+
+def submit_marketplace_refund(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    actor_user: User,
+) -> Refund:
+    """
+    Admin-only submission for a still-pending marketplace refund draft.
+
+    Rejects refunds already in 'processing', 'processed', or 'failed' so a
+    timed-out or in-flight refund can never be blindly resubmitted to Razorpay;
+    use sync_marketplace_refund or reconcile_refund to recover those safely.
+    """
+    _require_marketplace_admin(actor_user)
+    return _submit_refund_core(
+        db,
+        refund_id=refund_id,
+        business_id=None,
+        require_marketplace=True,
+        preserve_processing_on_timeout=True,
+    )
+
+
+def sync_marketplace_refund(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    actor_user: User,
+) -> Refund:
+    """Admin-only status sync for a marketplace refund against Razorpay outside DB locks."""
+    _require_marketplace_admin(actor_user)
+    return _sync_refund_status_core(
+        db,
+        refund_id=refund_id,
+        business_id=None,
+        require_marketplace=True,
+    )
+
+
+def list_admin_marketplace_refunds(
+    db: Session,
+    *,
+    actor_user: User,
+    order_id: uuid.UUID | None = None,
+    seller_order_id: uuid.UUID | None = None,
+    return_id: uuid.UUID | None = None,
+    business_id: uuid.UUID | None = None,
+    status: str | None = None,
+    refund_type: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+) -> dict:
+    """Platform-wide paginated listing of marketplace refunds for MARKETPLACE_ADMIN."""
+    _require_marketplace_admin(actor_user)
+
+    stmt = (
+        select(Refund)
+        .join(Payment, Payment.id == Refund.payment_id)
+        .join(Order, Order.id == Refund.order_id)
+        .outerjoin(SellerOrder, SellerOrder.id == Refund.seller_order_id)
+        .where(
+            Order.business_id.is_(None),
+            Refund.is_orphaned_capture_refund.is_(False),
+        )
+    )
+
+    if order_id is not None:
+        stmt = stmt.where(Refund.order_id == order_id)
+    if seller_order_id is not None:
+        stmt = stmt.where(Refund.seller_order_id == seller_order_id)
+    if return_id is not None:
+        stmt = stmt.where(Refund.return_id == return_id)
+    if business_id is not None:
+        stmt = stmt.where(SellerOrder.business_id == business_id)
+    if status:
+        stmt = stmt.where(Refund.status == status)
+    if refund_type:
+        stmt = stmt.where(Refund.refund_type == refund_type)
+
+    stmt = apply_sorting(stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order)
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)
+
+
+def get_admin_marketplace_refund_by_id(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    actor_user: User,
+) -> Refund:
+    """Fetch a single marketplace refund for MARKETPLACE_ADMIN; rejects legacy refunds."""
+    _require_marketplace_admin(actor_user)
+
+    row = db.execute(
+        select(Refund, Order.business_id.label("order_business_id"))
+        .join(Payment, Payment.id == Refund.payment_id)
+        .join(Order, Order.id == Refund.order_id)
+        .where(Refund.id == refund_id)
+    ).one_or_none()
+    if row is None:
+        raise ValueError("Refund not found")
+
+    refund, order_business_id = row
+    if order_business_id is not None or refund.is_orphaned_capture_refund:
+        raise ValueError("Only marketplace refunds are supported here")
+    return refund
+
+
+def list_customer_order_refunds(
+    db: Session,
+    *,
+    customer_id: uuid.UUID,
+    order_id: uuid.UUID,
+    status: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+) -> dict:
+    """Read-only refund history for a customer's own marketplace Order."""
+    owned_order = db.execute(
+        select(Order.id).where(
+            Order.id == order_id,
+            Order.customer_id == customer_id,
+            Order.business_id.is_(None),
+        )
+    ).scalar_one_or_none()
+    if owned_order is None:
+        raise ValueError("Order not found")
+
+    stmt = (
+        select(Refund)
+        .join(Payment, Payment.id == Refund.payment_id)
+        .where(
+            Refund.order_id == owned_order,
+            Payment.order_id == owned_order,
+            Refund.is_orphaned_capture_refund.is_(False),
+        )
+    )
+    if status:
+        stmt = stmt.where(Refund.status == status)
+
+    stmt = apply_sorting(stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order)
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)
+
+
+def list_seller_order_refunds(
+    db: Session,
+    *,
+    business_id: uuid.UUID,
+    seller_order_id: uuid.UUID,
+    status: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+) -> dict:
+    """Read-only refund history scoped to a single seller's own marketplace SellerOrder."""
+    so_row = db.execute(
+        select(SellerOrder.id, SellerOrder.marketplace_order_id)
+        .join(Order, Order.id == SellerOrder.marketplace_order_id)
+        .where(
+            SellerOrder.id == seller_order_id,
+            SellerOrder.business_id == business_id,
+            Order.business_id.is_(None),
+        )
+    ).one_or_none()
+    if so_row is None:
+        raise ValueError("Seller order not found")
+
+    stmt = (
+        select(Refund)
+        .join(Payment, Payment.id == Refund.payment_id)
+        .where(
+            Refund.seller_order_id == so_row.id,
+            Refund.order_id == so_row.marketplace_order_id,
+            Refund.is_orphaned_capture_refund.is_(False),
+        )
+    )
+    if status:
+        stmt = stmt.where(Refund.status == status)
+
+    stmt = apply_sorting(stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order)
     items, total = paginate_select(db, stmt, page=page, page_size=page_size)
     return build_paginated_response(items, total, page, page_size)

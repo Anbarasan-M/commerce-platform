@@ -88,6 +88,18 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
     fastapi_app.dependency_overrides.clear()
 
 
+@pytest.fixture(scope="session")
+def pg_isolated_session_factory():
+    """
+    Session-scoped disposable PostgreSQL database with Alembic schema + triggers.
+    Prevents multi-session concurrency tests from accumulating rows in persistent DB.
+    """
+    from tests.pg_isolation import ephemeral_pg_session_factory
+
+    with ephemeral_pg_session_factory() as ctx:
+        yield ctx
+
+
 _DEFAULT_PASSWORD = "StrongPass123!"
 _DEFAULT_PASSWORD_HASH = hash_password(_DEFAULT_PASSWORD)
 

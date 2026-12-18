@@ -479,8 +479,10 @@ def test_payment_capture_conflict_constraints_and_defaults_sqlite(
     db_session.rollback()
 
 
-def test_postgres_migration_5_and_hardening_schema_metadata():
-    pg_engine = create_engine(settings.DATABASE_URL)
+def test_postgres_migration_5_and_hardening_schema_metadata(
+    pg_isolated_session_factory,
+):
+    pg_engine, _ = pg_isolated_session_factory
     try:
         insp = inspect(pg_engine)
         tables = set(insp.get_table_names())
@@ -528,15 +530,17 @@ def test_postgres_migration_5_and_hardening_schema_metadata():
         }
         assert "uq_capture_conflict_payment_gateway_pid" in conflict_uniques
     finally:
-        pg_engine.dispose()
+        pass
 
 
-def test_postgres_runtime_constraints_updates_and_server_defaults():
+def test_postgres_runtime_constraints_updates_and_server_defaults(
+    pg_isolated_session_factory,
+):
     """
     Execute real PostgreSQL INSERT and UPDATE statements against all Migration 5 + j7e8f9a0b1c2
     constraints and server defaults inside an isolated transaction rolled back on exit.
     """
-    pg_engine = create_engine(settings.DATABASE_URL)
+    pg_engine, _ = pg_isolated_session_factory
     try:
         with pg_engine.connect() as conn:
             outer_tx = conn.begin()
@@ -821,4 +825,4 @@ def test_postgres_runtime_constraints_updates_and_server_defaults():
                 if outer_tx.is_active:
                     outer_tx.rollback()
     finally:
-        pg_engine.dispose()
+        pass

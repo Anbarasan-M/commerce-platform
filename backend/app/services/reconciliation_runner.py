@@ -3,10 +3,11 @@ import logging
 import threading
 from typing import Callable
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.database.database import SessionLocal
+from app.models.order import Order
 from app.models.payment import Payment
 from app.models.refund import Refund
 from app.services.payment_reconciliation_service import reconcile_payment
@@ -54,17 +55,37 @@ def get_stale_refund_candidates(
     stale_minutes: int = DEFAULT_REFUND_STALE_MINUTES,
     batch_size: int = DEFAULT_REFUND_BATCH_SIZE,
 ) -> list[tuple]:
-    """Return (refund_id, status) pairs for stale unresolved Razorpay refunds."""
+    """
+    Return (refund_id, status) pairs for stale unresolved Razorpay refunds.
+
+    Includes:
+      - pending/processing refunds with a stored provider_refund_id
+      - marketplace processing refunds whose provider_refund_id is NULL (e.g. submit timeout)
+        when parent Payment has provider_payment_id for exact receipt-based recovery.
+    """
     if batch_size <= 0:
         raise ValueError("refund_batch_size must be greater than 0")
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)
     return db.execute(
         select(Refund.id, Refund.status)
+        .join(Payment, Payment.id == Refund.payment_id)
+        .join(Order, Order.id == Payment.order_id)
         .where(
             Refund.provider == "razorpay",
-            Refund.status.in_(ELIGIBLE_REFUND_STATUSES),
-            Refund.provider_refund_id.is_not(None),
             Refund.updated_at <= cutoff,
+            or_(
+                and_(
+                    Refund.status.in_(ELIGIBLE_REFUND_STATUSES),
+                    Refund.provider_refund_id.is_not(None),
+                ),
+                and_(
+                    Order.business_id.is_(None),
+                    Refund.status == "processing",
+                    Refund.provider_refund_id.is_(None),
+                    Refund.is_orphaned_capture_refund.is_(False),
+                    Payment.provider_payment_id.is_not(None),
+                ),
+            ),
         )
         .order_by(Refund.updated_at.asc(), Refund.id.asc())
         .limit(batch_size)

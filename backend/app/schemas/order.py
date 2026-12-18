@@ -125,6 +125,7 @@ class SellerOrderResponse(BaseModel):
     discount_amount: Decimal
     total_amount: Decimal
     status: str
+    refund_status: str = "none"
     items: list[OrderItemResponse] = []
     created_at: datetime
     updated_at: datetime
