@@ -68,6 +68,26 @@ def rate_limit_auth(request: Request) -> None:
         )
 
 
+def rate_limit_guest_lookup(request: Request) -> None:
+    """FastAPI dependency enforcing rate limits on guest order lookup."""
+    if not settings.RATE_LIMIT_ENABLED:
+        return
+
+    client_ip = _extract_client_ip(request)
+    key = f"guest_lookup:{request.url.path}:{client_ip}"
+    retry_after = auth_rate_limiter.check(
+        key,
+        max_requests=settings.AUTH_RATE_LIMIT_REQUESTS,
+        window_seconds=settings.AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    )
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many guest order lookup attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 def reset_rate_limiters() -> None:
     """Clear all in-memory rate-limit buckets (used in tests)."""
     auth_rate_limiter.reset()

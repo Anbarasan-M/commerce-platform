@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session, selectinload
 
+from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.seller_order import SellerOrder
@@ -318,11 +319,36 @@ def update_shipment_status(
                 order_item = order_items_by_id.get(
                     shipment_item.order_item_id
                 )
-
                 if not order_item or order_item.order_id != order.id:
                     raise ValueError(
                         "Invalid order item in shipment"
                     )
+                if order_item.variant_id is None:
+                    raise ValueError(
+                        f"Product variant unavailable for {order_item.product_name}"
+                    )
+
+            # Batch-lock all Inventory rows in canonical ascending variant_id order.
+            sorted_variant_ids = sorted(
+                {order_items_by_id[si.order_item_id].variant_id for si in shipment_items}
+            )
+            db.execute(
+                select(Inventory)
+                .where(Inventory.variant_id.in_(sorted_variant_ids))
+                .order_by(Inventory.variant_id.asc())
+                .with_for_update()
+            ).scalars().all()
+
+            ordered_shipment_items = sorted(
+                shipment_items,
+                key=lambda si: (
+                    order_items_by_id[si.order_item_id].variant_id,
+                    si.order_item_id,
+                ),
+            )
+
+            for shipment_item in ordered_shipment_items:
+                order_item = order_items_by_id[shipment_item.order_item_id]
 
                 consume_inventory_for_order_item(
                     db,

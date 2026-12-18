@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_optional_current_user, require_platform_role
 from app.api.marketplace_carts import get_current_marketplace_cart
+from app.core.rate_limit import rate_limit_guest_lookup
 from app.database.dependencies import get_db
 from app.models.cart import Cart
 from app.models.user import User
@@ -120,7 +121,11 @@ def cancel_my_unpaid_order(
         raise HTTPException(status_code=code, detail=str(exc))
 
 
-@router.post("/orders/guest-lookup", response_model=MarketplaceOrderResponse)
+@router.post(
+    "/orders/guest-lookup",
+    response_model=MarketplaceOrderResponse,
+    dependencies=[Depends(rate_limit_guest_lookup)],
+)
 def guest_order_lookup(
     payload: GuestOrderLookupRequest,
     db: Session = Depends(get_db),

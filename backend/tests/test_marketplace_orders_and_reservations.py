@@ -4,7 +4,9 @@ from decimal import Decimal
 import uuid
 
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
+from app.core.config import settings
 from app.models.business import Business
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
@@ -442,3 +444,195 @@ def test_reservation_expiration_and_idempotent_release(
         == 0
     )
     assert inv.reserved_quantity == 0
+
+
+def test_shipment_dispatch_locks_inventory_in_ascending_variant_id_order(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+):
+    seller = create_user(email="lock_ship@example.com")
+    headers = auth_headers(seller)
+
+    biz_id = client.post(
+        "/businesses/",
+        json={
+            "name": "Lock Ship Biz",
+            "slug": f"lock-ship-{uuid.uuid4().hex[:6]}",
+            "business_type": "retail",
+        },
+        headers=headers,
+    ).json()["id"]
+    biz = db_session.query(Business).filter(Business.id == uuid.UUID(biz_id)).first()
+    biz.approval_status = "approved"
+    db_session.commit()
+
+    store_id = client.post(
+        f"/businesses/{biz_id}/stores",
+        json={"name": "Lock Ship Store", "slug": f"lock-ship-st-{uuid.uuid4().hex[:6]}"},
+        headers=headers,
+    ).json()["id"]
+
+    prod_id = client.post(
+        f"/businesses/{biz_id}/stores/{store_id}/products",
+        json={"name": "Multi Variant", "slug": f"multi-var-{uuid.uuid4().hex[:6]}"},
+        headers=headers,
+    ).json()["id"]
+    prod = db_session.query(Product).filter(Product.id == uuid.UUID(prod_id)).first()
+    prod.status = "active"
+    db_session.commit()
+
+    v1_id = client.post(
+        f"/businesses/{biz_id}/stores/{store_id}/products/{prod_id}/variants",
+        json={"name": "V1", "sku": f"LS-V1-{uuid.uuid4().hex[:4]}", "price": "100.00"},
+        headers=headers,
+    ).json()["id"]
+    v2_id = client.post(
+        f"/businesses/{biz_id}/stores/{store_id}/products/{prod_id}/variants",
+        json={"name": "V2", "sku": f"LS-V2-{uuid.uuid4().hex[:4]}", "price": "200.00"},
+        headers=headers,
+    ).json()["id"]
+
+    for vid in (v1_id, v2_id):
+        client.post(
+            f"/businesses/{biz_id}/stores/{store_id}/products/{prod_id}/variants/{vid}/inventory/adjustments",
+            json={"quantity_change": 5, "reason": "Init"},
+            headers=headers,
+        )
+
+    cart_headers = {"X-Cart-Session": client.post("/marketplace/carts/").json()["session_id"]}
+    client.post(
+        "/marketplace/carts/items",
+        json={"variant_id": v1_id, "quantity": 1},
+        headers=cart_headers,
+    )
+    client.post(
+        "/marketplace/carts/items",
+        json={"variant_id": v2_id, "quantity": 1},
+        headers=cart_headers,
+    )
+    order_data = client.post(
+        "/marketplace/carts/checkout",
+        json=_checkout_payload("lock.ship@example.com"),
+        headers=cart_headers,
+    ).json()
+
+    order_obj = db_session.query(Order).filter(Order.id == uuid.UUID(order_data["id"])).first()
+    db_session.add(
+        Payment(
+            order_id=order_obj.id,
+            business_id=uuid.UUID(biz_id),
+            store_id=uuid.UUID(store_id),
+            payment_number=f"PAY-{uuid.uuid4().hex[:10].upper()}",
+            provider="razorpay",
+            amount=order_obj.total_amount,
+            currency="INR",
+            status="captured",
+        )
+    )
+    order_obj.payment_status = "paid"
+    db_session.commit()
+
+    so = order_data["seller_orders"][0]
+    for st in ("confirmed", "processing"):
+        client.patch(
+            f"/businesses/{biz_id}/seller-orders/{so['id']}/status",
+            json={"status": st},
+            headers=headers,
+        )
+
+    shp_resp = client.post(
+        f"/businesses/{biz_id}/orders/{so['id']}/shipments",
+        json={
+            "carrier": "Delhivery",
+            "items": [
+                {"order_item_id": item["id"], "quantity": 1}
+                for item in so["items"]
+            ],
+        },
+        headers=headers,
+    )
+    assert shp_resp.status_code == 201
+    shp_id = shp_resp.json()["id"]
+    client.patch(
+        f"/businesses/{biz_id}/shipments/{shp_id}/status",
+        json={"status": "ready_to_ship"},
+        headers=headers,
+    )
+
+    locked_variants: list[str] = []
+
+    def _listen_inv(conn, cursor, statement, parameters, context, executemany):
+        if "FROM inventories" in statement and "inventories.variant_id IN" not in statement and parameters:
+            locked_variants.append(str(parameters[0]))
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", _listen_inv)
+    try:
+        shipped = client.patch(
+            f"/businesses/{biz_id}/shipments/{shp_id}/status",
+            json={"status": "shipped"},
+            headers=headers,
+        )
+        assert shipped.status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", _listen_inv)
+
+    expected_order = sorted([uuid.UUID(v1_id).hex, uuid.UUID(v2_id).hex])
+    assert locked_variants == expected_order
+
+    # Duplicate dispatch cannot consume inventory twice
+    dup = client.patch(
+        f"/businesses/{biz_id}/shipments/{shp_id}/status",
+        json={"status": "shipped"},
+        headers=headers,
+    )
+    assert dup.status_code == 400
+
+
+def test_guest_order_lookup_rate_limiting(
+    client: TestClient,
+    db_session,
+    create_user,
+    auth_headers,
+    monkeypatch,
+):
+    seller = create_user(email="rl_seller@example.com")
+    item = _create_approved_seller_item(
+        client, db_session, user=seller, auth_headers=auth_headers,
+        name="RL Item", slug="rl-item", price="100.00", stock=5,
+    )
+    cart_headers = {"X-Cart-Session": client.post("/marketplace/carts/").json()["session_id"]}
+    client.post(
+        "/marketplace/carts/items",
+        json={"variant_id": item["variant_id"], "quantity": 1},
+        headers=cart_headers,
+    )
+    order_data = client.post(
+        "/marketplace/carts/checkout",
+        json=_checkout_payload("rl.guest@example.com"),
+        headers=cart_headers,
+    ).json()
+
+    monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_REQUESTS", 3)
+
+    for _ in range(3):
+        resp = client.post(
+            "/marketplace/orders/guest-lookup",
+            json={
+                "order_number": order_data["order_number"],
+                "customer_email": "rl.guest@example.com",
+            },
+        )
+        assert resp.status_code == 200
+
+    limited = client.post(
+        "/marketplace/orders/guest-lookup",
+        json={
+            "order_number": order_data["order_number"],
+            "customer_email": "rl.guest@example.com",
+        },
+    )
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers

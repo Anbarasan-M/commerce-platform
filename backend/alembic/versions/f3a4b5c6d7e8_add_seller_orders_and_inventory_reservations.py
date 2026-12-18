@@ -349,7 +349,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Revert seller_orders and inventory_reservations schema changes."""
+    """
+    Revert seller_orders and inventory_reservations schema changes.
+
+    LIMITATION: Restoring NOT NULL on orders.business_id and orders.store_id
+    will fail if multi-seller marketplace orders (where business_id IS NULL
+    and store_id IS NULL) already exist in the database.
+    """
     op.drop_constraint("fk_returns_seller_order_id", "returns", type_="foreignkey")
     op.drop_column("returns", "seller_order_id")
 
