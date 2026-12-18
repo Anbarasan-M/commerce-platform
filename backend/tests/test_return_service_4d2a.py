@@ -39,9 +39,9 @@ from app.schemas.returns import (
 )
 from app.schemas.shipment import ShipmentResponse
 from app.services.return_service import (
-    ACTIVE_RETURN_QUANTITY_STATUSES,
     approve_return,
     cancel_customer_return,
+    cancel_guest_marketplace_return,
     complete_return,
     create_guest_marketplace_return,
     create_marketplace_return,
@@ -503,7 +503,31 @@ def test_customer_and_seller_isolation_and_admin_oversight(
             ),
         )
     with pytest.raises(ValueError, match="Return request not found"):
+        update_return_status(
+            db_session,
+            ctx["biz_b"].id,
+            ret_a.id,
+            "rejected",
+            description="Unauthorized seller B update",
+        )
+    with pytest.raises(ValueError, match="Return request not found"):
         complete_return(db_session, ctx["biz_b"].id, ret_a.id)
+
+    # Approve as Seller A and verify Seller B still cannot transition status via update_return_status
+    approved_by_a = approve_return(
+        db_session, ctx["biz_a"].id, ret_a.id, ReturnApproval(decision_notes="OK")
+    )
+    assert approved_by_a.status == "approved"
+    with pytest.raises(ValueError, match="Return request not found"):
+        update_return_status(
+            db_session,
+            ctx["biz_b"].id,
+            ret_a.id,
+            "pickup_scheduled",
+            description="Cross-seller hijack",
+        )
+    db_session.refresh(ret_a)
+    assert ret_a.status == "approved"
 
     # Seller A lists with seller_order_id filter; Admin oversees both sellers
     biz_a_page = get_business_returns(
@@ -621,6 +645,136 @@ def test_guest_return_ownership_and_registered_order_rejection(
             fn()
 
 
+def test_guest_return_cancellation_lifecycle(
+    db_session,
+    create_user,
+    create_business_with_membership,
+    create_store,
+    create_product,
+    create_variant,
+):
+    guest_ctx_1 = _seed_marketplace_delivered_order(
+        db_session,
+        create_user=create_user,
+        create_business_with_membership=create_business_with_membership,
+        create_store=create_store,
+        create_product=create_product,
+        create_variant=create_variant,
+        is_guest=True,
+        qty_a=4,
+    )
+    guest_ctx_2 = _seed_marketplace_delivered_order(
+        db_session,
+        create_user=create_user,
+        create_business_with_membership=create_business_with_membership,
+        create_store=create_store,
+        create_product=create_product,
+        create_variant=create_variant,
+        is_guest=True,
+        qty_a=4,
+    )
+    reg_ctx = _seed_marketplace_delivered_order(
+        db_session,
+        create_user=create_user,
+        create_business_with_membership=create_business_with_membership,
+        create_store=create_store,
+        create_product=create_product,
+        create_variant=create_variant,
+        is_guest=False,
+        qty_a=4,
+    )
+
+    ret_1 = create_guest_marketplace_return(
+        db_session,
+        order_number=guest_ctx_1["order"].order_number,
+        customer_email=guest_ctx_1["order"].customer_email,
+        seller_order_id=guest_ctx_1["so_a"].id,
+        return_data=ReturnCreate(
+            reason="Need to change items",
+            items=[ReturnItemCreate(shipment_item_id=guest_ctx_1["si_a"].id, quantity=4)],
+        ),
+    )
+    ret_reg = create_marketplace_return(
+        db_session,
+        order_id=reg_ctx["order"].id,
+        seller_order_id=reg_ctx["so_a"].id,
+        customer_id=reg_ctx["customer_id"],
+        requested_by_user_id=reg_ctx["customer_user"].id,
+        return_data=ReturnCreate(
+            reason="Registered customer return",
+            items=[ReturnItemCreate(shipment_item_id=reg_ctx["si_a"].id, quantity=2)],
+        ),
+    )
+
+    # Wrong email rejected
+    with pytest.raises(ValueError, match="Order not found"):
+        cancel_guest_marketplace_return(
+            db_session,
+            return_id=ret_1.id,
+            order_number=guest_ctx_1["order"].order_number,
+            customer_email="wrong@example.com",
+        )
+
+    # Wrong order number rejected
+    with pytest.raises(ValueError, match="Order not found"):
+        cancel_guest_marketplace_return(
+            db_session,
+            return_id=ret_1.id,
+            order_number="ORD-NONEXISTENT",
+            customer_email=guest_ctx_1["order"].customer_email,
+        )
+
+    # Never allow cancellation by return ID alone when paired with another verified guest order
+    with pytest.raises(ValueError, match="Return request not found"):
+        cancel_guest_marketplace_return(
+            db_session,
+            return_id=ret_1.id,
+            order_number=guest_ctx_2["order"].order_number,
+            customer_email=guest_ctx_2["order"].customer_email,
+        )
+
+    # Registered customer order (customer_id IS NOT NULL) rejected
+    with pytest.raises(ValueError, match="Registered customer orders"):
+        cancel_guest_marketplace_return(
+            db_session,
+            return_id=ret_reg.id,
+            order_number=reg_ctx["order"].order_number,
+            customer_email=reg_ctx["order"].customer_email,
+        )
+
+    # Valid normalized guest cancellation in 'requested' status succeeds and releases qty
+    cancelled = cancel_guest_marketplace_return(
+        db_session,
+        return_id=ret_1.id,
+        order_number=" " + guest_ctx_1["order"].order_number.lower() + " ",
+        customer_email=" " + guest_ctx_1["order"].customer_email.upper() + " ",
+        note="Guest changed mind",
+    )
+    assert cancelled.status == "cancelled"
+    assert cancelled.tracking_events[-1].description == "Guest changed mind"
+
+    # Re-submitting all 4 units succeeds because cancelled released the reservation,
+    # then seller approval blocks subsequent guest cancellation
+    ret_1b = create_guest_marketplace_return(
+        db_session,
+        order_number=guest_ctx_1["order"].order_number,
+        customer_email=guest_ctx_1["order"].customer_email,
+        seller_order_id=guest_ctx_1["so_a"].id,
+        return_data=ReturnCreate(
+            reason="Re-request after cancel",
+            items=[ReturnItemCreate(shipment_item_id=guest_ctx_1["si_a"].id, quantity=4)],
+        ),
+    )
+    approve_return(db_session, guest_ctx_1["biz_a"].id, ret_1b.id, ReturnApproval())
+    with pytest.raises(ValueError, match="only cancel returns in requested status"):
+        cancel_guest_marketplace_return(
+            db_session,
+            return_id=ret_1b.id,
+            order_number=guest_ctx_1["order"].order_number,
+            customer_email=guest_ctx_1["order"].customer_email,
+        )
+
+
 def test_delivered_quantity_accounting_cancel_reject_and_active_statuses(
     db_session,
     create_user,
@@ -674,18 +828,7 @@ def test_delivered_quantity_accounting_cancel_reject_and_active_statuses(
             ),
         )
 
-    # 5 delivered units: test every ACTIVE_RETURN_QUANTITY_STATUSES reserves qty,
-    # while customer cancellation & seller rejection release qty.
-    assert set(ACTIVE_RETURN_QUANTITY_STATUSES) == {
-        "requested",
-        "approved",
-        "pickup_scheduled",
-        "picked_up",
-        "received",
-        "inspected",
-        "completed",
-    }
-
+    # Dynamic accounting across every active lifecycle status and release states
     ctx = _seed_marketplace_delivered_order(
         db_session,
         create_user=create_user,
@@ -696,27 +839,90 @@ def test_delivered_quantity_accounting_cancel_reject_and_active_statuses(
         qty_a=5,
     )
 
-    # Request 2 -> customer cancels -> still 5 available
-    r_cancel = create_marketplace_return(
+    def _assert_remaining(expected_remaining: int):
+        with pytest.raises(
+            ValueError,
+            match=f"Only {expected_remaining} units remain eligible for return.",
+        ):
+            create_marketplace_return(
+                db_session,
+                order_id=ctx["order"].id,
+                seller_order_id=ctx["so_a"].id,
+                customer_id=ctx["customer_id"],
+                requested_by_user_id=ctx["customer_user"].id,
+                return_data=ReturnCreate(
+                    reason="Probe remaining quantity",
+                    items=[
+                        ReturnItemCreate(
+                            shipment_item_id=ctx["si_a"].id,
+                            quantity=expected_remaining + 1,
+                        )
+                    ],
+                ),
+            )
+
+    # Reserve 3 and advance sequentially through every active status:
+    # requested -> approved -> pickup_scheduled -> picked_up -> received -> inspected -> completed
+    ret_active = create_marketplace_return(
         db_session,
         order_id=ctx["order"].id,
         seller_order_id=ctx["so_a"].id,
         customer_id=ctx["customer_id"],
         requested_by_user_id=ctx["customer_user"].id,
         return_data=ReturnCreate(
-            reason="Cancel me",
+            reason="Active reservation 3",
+            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=3)],
+        ),
+    )
+    _assert_remaining(2)
+
+    approve_return(db_session, ctx["biz_a"].id, ret_active.id, ReturnApproval())
+    _assert_remaining(2)
+
+    for status_step in ("pickup_scheduled", "picked_up", "received"):
+        update_return_status(db_session, ctx["biz_a"].id, ret_active.id, status_step)
+        _assert_remaining(2)
+
+    inspect_return(
+        db_session,
+        ctx["biz_a"].id,
+        ret_active.id,
+        ReturnInspection(
+            items=[
+                ReturnItemInspection(
+                    return_item_id=ret_active.items[0].id,
+                    item_condition="good",
+                    restock_quantity=2,
+                )
+            ]
+        ),
+    )
+    _assert_remaining(2)
+
+    complete_return(db_session, ctx["biz_a"].id, ret_active.id)
+    _assert_remaining(2)
+
+    # Now use the remaining 2 units to prove cancel / reject / seller-cancel release quantities cleanly
+    r_cust_cancel = create_marketplace_return(
+        db_session,
+        order_id=ctx["order"].id,
+        seller_order_id=ctx["so_a"].id,
+        customer_id=ctx["customer_id"],
+        requested_by_user_id=ctx["customer_user"].id,
+        return_data=ReturnCreate(
+            reason="Customer cancel release",
             items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=2)],
         ),
     )
-    cancelled = cancel_customer_return(
+    _assert_remaining(0)
+    cancel_customer_return(
         db_session,
-        return_id=r_cancel.id,
+        return_id=r_cust_cancel.id,
         customer_id=ctx["customer_id"],
-        note="Decided to keep it",
+        note="Keep remaining 2",
     )
-    assert cancelled.status == "cancelled"
+    _assert_remaining(2)
 
-    # Request 3 -> seller rejects -> still 5 available
     r_reject = create_marketplace_return(
         db_session,
         order_id=ctx["order"].id,
@@ -724,10 +930,11 @@ def test_delivered_quantity_accounting_cancel_reject_and_active_statuses(
         customer_id=ctx["customer_id"],
         requested_by_user_id=ctx["customer_user"].id,
         return_data=ReturnCreate(
-            reason="Reject me",
-            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=3)],
+            reason="Seller reject release",
+            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=2)],
         ),
     )
+    _assert_remaining(0)
     rejected = reject_return(
         db_session,
         ctx["biz_a"].id,
@@ -735,53 +942,39 @@ def test_delivered_quantity_accounting_cancel_reject_and_active_statuses(
         ReturnApproval(decision_notes="Outside policy"),
     )
     assert rejected.status == "rejected"
-    assert rejected.decision_notes == "Outside policy"
+    _assert_remaining(2)
 
-    # Now reserve 4 -> approve -> customer cancel blocked after approved -> 1 remains
-    r_keep = create_marketplace_return(
+    r_seller_cancel = create_marketplace_return(
         db_session,
         order_id=ctx["order"].id,
         seller_order_id=ctx["so_a"].id,
         customer_id=ctx["customer_id"],
         requested_by_user_id=ctx["customer_user"].id,
         return_data=ReturnCreate(
-            reason="Partial return 4",
-            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=4)],
+            reason="Approved then seller-cancelled",
+            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=2)],
         ),
     )
-    approve_return(db_session, ctx["biz_a"].id, r_keep.id, ReturnApproval())
+    approve_return(db_session, ctx["biz_a"].id, r_seller_cancel.id, ReturnApproval())
     with pytest.raises(ValueError, match="only cancel returns in requested status"):
         cancel_customer_return(
-            db_session, return_id=r_keep.id, customer_id=ctx["customer_id"]
+            db_session, return_id=r_seller_cancel.id, customer_id=ctx["customer_id"]
         )
+    update_return_status(db_session, ctx["biz_a"].id, r_seller_cancel.id, "cancelled")
+    _assert_remaining(2)
 
-    # Attempting to return 2 fails since only 1 remains eligible
-    with pytest.raises(ValueError, match="Only 1 units remain eligible"):
-        create_marketplace_return(
-            db_session,
-            order_id=ctx["order"].id,
-            seller_order_id=ctx["so_a"].id,
-            customer_id=ctx["customer_id"],
-            requested_by_user_id=ctx["customer_user"].id,
-            return_data=ReturnCreate(
-                reason="Over limit",
-                items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=2)],
-            ),
-        )
-
-    # Remaining 1 succeeds
-    r_last = create_marketplace_return(
+    r_final = create_marketplace_return(
         db_session,
         order_id=ctx["order"].id,
         seller_order_id=ctx["so_a"].id,
         customer_id=ctx["customer_id"],
         requested_by_user_id=ctx["customer_user"].id,
         return_data=ReturnCreate(
-            reason="Final 1",
-            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=1)],
+            reason="Claim remaining 2 after release",
+            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=2)],
         ),
     )
-    assert r_last.items[0].quantity == 1
+    assert r_final.items[0].quantity == 2
 
 
 def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
@@ -803,28 +996,9 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
         stock_a=10,
     )
 
-    # Split SellerOrder A's item across a second delivered shipment of the SAME variant
-    # to test multi-shipment same-variant restocking!
-    prod_a2 = create_product(business=ctx["biz_a"], store=ctx["store_a"], status="active")
-    var_a2 = create_variant(
-        product=prod_a2, sku=f"SKU-A2-{uuid.uuid4().hex[:6]}", price=Decimal("200.00")
-    )
-    inv_a2 = Inventory(variant_id=var_a2.id, quantity_on_hand=30, reserved_quantity=0)
-    db_session.add(inv_a2)
-    db_session.flush()
-
-    oi_a2 = OrderItem(
-        order_id=ctx["order"].id,
-        seller_order_id=ctx["so_a"].id,
-        product_id=prod_a2.id,
-        variant_id=var_a2.id,
-        product_name=prod_a2.name,
-        variant_name=var_a2.name,
-        sku=var_a2.sku,
-        quantity=3,
-        unit_price=Decimal("200.00"),
-        line_total=Decimal("600.00"),
-    )
+    # Split the SAME OrderItem (oi_a, qty=5 on var_a) across two partial delivered shipments:
+    # Shipment 1: 3 units, Shipment 2: 2 units (3 + 2 = 5).
+    ctx["si_a"].quantity = 3
     ship_a2 = Shipment(
         business_id=ctx["biz_a"].id,
         order_id=ctx["order"].id,
@@ -834,12 +1008,17 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
         shipping_address=_SHIPPING_ADDRESS,
         inventory_consumed=True,
     )
-    db_session.add_all([oi_a2, ship_a2])
+    db_session.add(ship_a2)
     db_session.flush()
-    si_a2 = ShipmentItem(shipment_id=ship_a2.id, order_item_id=oi_a2.id, quantity=3)
+    si_a2 = ShipmentItem(
+        shipment_id=ship_a2.id,
+        order_item_id=ctx["oi_a"].id,
+        quantity=2,
+    )
     db_session.add(si_a2)
     db_session.commit()
 
+    # Create ONE return containing BOTH ShipmentItems mapping to the SAME OrderItem/variant
     ret = create_marketplace_return(
         db_session,
         order_id=ctx["order"].id,
@@ -847,9 +1026,9 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
         customer_id=ctx["customer_id"],
         requested_by_user_id=ctx["customer_user"].id,
         return_data=ReturnCreate(
-            reason="Returning both variants",
+            reason="Returning units from both partial shipments",
             items=[
-                ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=3),
+                ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=2),
                 ReturnItemCreate(shipment_item_id=si_a2.id, quantity=2),
             ],
         ),
@@ -865,9 +1044,7 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
 
     # Stock untouched before completion
     db_session.refresh(ctx["inv_a"])
-    db_session.refresh(inv_a2)
     assert ctx["inv_a"].quantity_on_hand == 10
-    assert inv_a2.quantity_on_hand == 30
 
     item_by_si = {ri.shipment_item_id: ri for ri in ret.items}
     inspected = inspect_return(
@@ -883,11 +1060,11 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
                 ),
                 ReturnItemInspection(
                     return_item_id=item_by_si[si_a2.id].id,
-                    item_condition="damaged",
-                    restock_quantity=0,
+                    item_condition="good",
+                    restock_quantity=1,
                 ),
             ],
-            notes="2 units restockable, 2 units damaged",
+            notes="Both partial shipment items approved with positive restock",
         ),
     )
     assert inspected.status == "inspected"
@@ -896,23 +1073,71 @@ def test_complete_return_restocking_exactly_once_and_no_financial_side_effects(
     assert completed.status == "completed"
     assert completed.completed_at is not None
 
+    # Combined inventory increase: 10 + 2 + 1 = 13
     db_session.refresh(ctx["inv_a"])
-    db_session.refresh(inv_a2)
-    assert ctx["inv_a"].quantity_on_hand == 12
-    assert inv_a2.quantity_on_hand == 30  # damaged -> 0 restocked
+    assert ctx["inv_a"].quantity_on_hand == 13
 
-    movements = db_session.query(InventoryMovement).all()
-    assert len(movements) == 1
-    assert movements[0].inventory_id == ctx["inv_a"].id
-    assert movements[0].movement_type == "return"
-    assert movements[0].quantity_change == 2
+    # Assert exact deterministic sequential movements
+    expected_ordered_restocks = [
+        ri.restock_quantity
+        for ri in sorted(
+            ret.items,
+            key=lambda item: (ctx["oi_a"].variant_id, item.shipment_item_id, item.id),
+        )
+    ]
+    assert set(expected_ordered_restocks) == {1, 2}
 
-    # Repeated complete_return fails and does NOT restock again
+    movements = (
+        db_session.query(InventoryMovement)
+        .filter(InventoryMovement.inventory_id == ctx["inv_a"].id)
+        .all()
+    )
+    assert len(movements) == 2
+    assert [m.movement_type for m in movements] == ["return", "return"]
+    assert [m.quantity_change for m in movements] == expected_ordered_restocks
+    assert movements[0].quantity_after == 10 + expected_ordered_restocks[0]
+    assert movements[1].quantity_after == 13
+
+    # Retry completion -> rejected, inventory and movement count unchanged
     with pytest.raises(ValueError, match="Only inspected returns can be completed"):
         complete_return(db_session, ctx["biz_a"].id, ret.id)
     db_session.refresh(ctx["inv_a"])
-    assert ctx["inv_a"].quantity_on_hand == 12
-    assert db_session.query(InventoryMovement).count() == 1
+    assert ctx["inv_a"].quantity_on_hand == 13
+    assert db_session.query(InventoryMovement).count() == 2
+
+    # Damaged item from remaining 1 unit on si_a completes with 0 inventory change
+    ret_damaged = create_marketplace_return(
+        db_session,
+        order_id=ctx["order"].id,
+        seller_order_id=ctx["so_a"].id,
+        customer_id=ctx["customer_id"],
+        requested_by_user_id=ctx["customer_user"].id,
+        return_data=ReturnCreate(
+            reason="Remaining damaged unit",
+            items=[ReturnItemCreate(shipment_item_id=ctx["si_a"].id, quantity=1)],
+        ),
+    )
+    approve_return(db_session, ctx["biz_a"].id, ret_damaged.id, ReturnApproval())
+    for st in ("pickup_scheduled", "picked_up", "received"):
+        update_return_status(db_session, ctx["biz_a"].id, ret_damaged.id, st)
+    inspect_return(
+        db_session,
+        ctx["biz_a"].id,
+        ret_damaged.id,
+        ReturnInspection(
+            items=[
+                ReturnItemInspection(
+                    return_item_id=ret_damaged.items[0].id,
+                    item_condition="damaged",
+                    restock_quantity=0,
+                )
+            ]
+        ),
+    )
+    assert complete_return(db_session, ctx["biz_a"].id, ret_damaged.id).status == "completed"
+    db_session.refresh(ctx["inv_a"])
+    assert ctx["inv_a"].quantity_on_hand == 13
+    assert db_session.query(InventoryMovement).count() == 2
 
     # Strict 4D-2 boundary: ZERO financial side effects created
     db_session.refresh(ctx["order"])
@@ -1191,12 +1416,14 @@ def test_postgres_canonical_lock_order_and_concurrent_return_safety():
         finally:
             prep_db.close()
 
-        for_update_sqls: list[str] = []
+        for_update_by_conn: dict[int, list[str]] = {}
+        trace_lock = threading.Lock()
 
         @event.listens_for(pg_engine, "before_cursor_execute")
         def _capture_for_update(conn, cursor, statement, params, context, executemany):
             if "FOR UPDATE" in statement.upper():
-                for_update_sqls.append(statement)
+                with trace_lock:
+                    for_update_by_conn.setdefault(id(conn), []).append(statement)
 
         # Concurrent duplicate complete_return on multi_ret_id
         comp_barrier = threading.Barrier(2)
@@ -1222,16 +1449,22 @@ def test_postgres_canonical_lock_order_and_concurrent_return_safety():
         comp_err = next(r[1] for r in comp_results if r[0] == "err")
         assert "Only inspected returns can be completed" in comp_err
 
-        # Verify FOR UPDATE statements follow Order -> SellerOrder -> Return -> Inventory (variant_id ASC),
+        # Verify FOR UPDATE statements per connection follow Order -> SellerOrder -> Return -> Inventory (variant_id ASC),
         # with ZERO FOR UPDATE on shipments or shipment_items!
+        all_for_update = [s for sqls in for_update_by_conn.values() for s in sqls]
         assert not any(
             "FROM shipments" in sql or "FROM shipment_items" in sql
-            for sql in for_update_sqls
+            for sql in all_for_update
+        )
+        winner_sqls = next(
+            sqls
+            for sqls in for_update_by_conn.values()
+            if any("FROM inventories" in sql for sql in sqls)
         )
         inv_idx = next(
-            i for i, sql in enumerate(for_update_sqls) if "FROM inventories" in sql
+            i for i, sql in enumerate(winner_sqls) if "FROM inventories" in sql
         )
-        assert "ORDER BY inventories.variant_id ASC" in for_update_sqls[inv_idx]
+        assert "ORDER BY inventories.variant_id ASC" in winner_sqls[inv_idx]
         tables_before_inv = [
             "orders"
             if "FROM orders" in s
@@ -1240,13 +1473,9 @@ def test_postgres_canonical_lock_order_and_concurrent_return_safety():
             else "returns"
             if "FROM returns" in s
             else "other"
-            for s in for_update_sqls[:inv_idx]
+            for s in winner_sqls[:inv_idx]
         ]
-        assert "orders" in tables_before_inv
-        assert "seller_orders" in tables_before_inv
-        assert "returns" in tables_before_inv
-        assert tables_before_inv.index("orders") < tables_before_inv.index("seller_orders")
-        assert tables_before_inv.index("seller_orders") < tables_before_inv.index("returns")
+        assert tables_before_inv == ["orders", "seller_orders", "returns"]
 
         verify_db = pg_factory()
         try:

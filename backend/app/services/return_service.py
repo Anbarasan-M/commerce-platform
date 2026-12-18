@@ -83,12 +83,15 @@ def _resolve_return_hint(
     *,
     return_id: UUID,
     business_id: UUID | None = None,
+    order_id: UUID | None = None,
 ) -> tuple[UUID, UUID, UUID | None]:
     stmt = select(Return.id, Return.order_id, Return.seller_order_id).where(
         Return.id == return_id
     )
     if business_id is not None:
         stmt = stmt.where(Return.business_id == business_id)
+    if order_id is not None:
+        stmt = stmt.where(Return.order_id == order_id)
 
     row = db.execute(stmt).one_or_none()
     if row is None:
@@ -564,6 +567,28 @@ def reject_return(
         raise
 
 
+def _apply_customer_cancellation(
+    db: Session,
+    return_request: Return,
+    *,
+    note: str | None,
+    default_description: str,
+) -> Return:
+    if return_request.status != "requested":
+        raise ValueError("Customers can only cancel returns in requested status")
+
+    return_request.status = "cancelled"
+    db.add(
+        ReturnTrackingEvent(
+            return_id=return_request.id,
+            status="cancelled",
+            description=(note or default_description),
+        )
+    )
+    db.commit()
+    return _load_return_detail(db, return_id=return_request.id)
+
+
 def cancel_customer_return(
     db: Session,
     *,
@@ -583,21 +608,67 @@ def cancel_customer_return(
             require_marketplace_order=True,
         )
         assert return_request is not None
-
-        if return_request.status != "requested":
-            raise ValueError("Customers can only cancel returns in requested status")
-
-        return_request.status = "cancelled"
-        db.add(
-            ReturnTrackingEvent(
-                return_id=return_request.id,
-                status="cancelled",
-                description=(note or "Cancelled by customer"),
-            )
+        return _apply_customer_cancellation(
+            db,
+            return_request,
+            note=note,
+            default_description="Cancelled by customer",
         )
+    except Exception:
+        db.rollback()
+        raise
 
-        db.commit()
-        return _load_return_detail(db, return_id=return_request.id)
+
+def cancel_guest_marketplace_return(
+    db: Session,
+    *,
+    return_id: UUID,
+    order_number: str,
+    customer_email: str,
+    note: str | None = None,
+) -> Return:
+    """
+    Allow an unauthenticated guest customer to cancel a marketplace return
+    while status is 'requested', after verifying normalized (order_number,
+    customer_email) and Order.customer_id IS NULL.
+
+    Canonical lock order: Order -> SellerOrder -> Return.
+    """
+    try:
+        order_hint = _find_verified_guest_order(
+            db,
+            order_number=order_number,
+            customer_email=customer_email,
+        )
+        _, order_id, seller_order_id = _resolve_return_hint(
+            db,
+            return_id=return_id,
+            order_id=order_hint.id,
+        )
+        order, _, return_request = _lock_return_hierarchy(
+            db,
+            order_id=order_id,
+            seller_order_id=seller_order_id,
+            return_id=return_id,
+            require_marketplace_order=True,
+        )
+        if order.customer_id is not None:
+            raise ValueError(
+                "Registered customer orders must use authenticated return endpoints"
+            )
+        if (
+            order.order_number != order_number.strip().upper()
+            or order.customer_email != customer_email.strip().lower()
+        ):
+            raise ValueError("Order not found")
+
+        assert return_request is not None
+        return _apply_customer_cancellation(
+            db,
+            return_request,
+            note=note,
+            default_description="Cancelled by guest customer",
+        )
     except Exception:
         db.rollback()
         raise
