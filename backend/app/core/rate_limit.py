@@ -69,12 +69,14 @@ def rate_limit_auth(request: Request) -> None:
 
 
 def rate_limit_guest_lookup(request: Request) -> None:
-    """FastAPI dependency enforcing rate limits on guest order lookup."""
+    """FastAPI dependency enforcing rate limits on guest order and return lookup/actions."""
     if not settings.RATE_LIMIT_ENABLED:
         return
 
     client_ip = _extract_client_ip(request)
-    key = f"guest_lookup:{request.url.path}:{client_ip}"
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None) or request.url.path
+    key = f"guest_lookup:{route_path}:{client_ip}"
     retry_after = auth_rate_limiter.check(
         key,
         max_requests=settings.AUTH_RATE_LIMIT_REQUESTS,

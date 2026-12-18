@@ -27,6 +27,23 @@ class GuestReturnListLookupRequest(BaseModel):
     status: str | None = Field(default=None, max_length=30)
 
 
+class GuestReturnLookupByOrderRequest(BaseModel):
+    customer_email: EmailStr
+    order_number: str | None = Field(default=None, min_length=3, max_length=50)
+    seller_order_id: uuid.UUID | None = None
+    status: str | None = Field(default=None, max_length=30)
+
+
+class ReturnCancelRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class GuestReturnCancelRequest(BaseModel):
+    customer_email: EmailStr
+    order_number: str | None = Field(default=None, min_length=3, max_length=50)
+    note: str | None = Field(default=None, max_length=1000)
+
+
 class ReturnApproval(BaseModel):
     decision_notes: str | None = Field(
         default=None,
