@@ -12,6 +12,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    event,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -148,4 +149,18 @@ class SellerLedgerEntry(Base):
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+    )
+
+
+@event.listens_for(SellerLedgerEntry, "before_update")
+def _prevent_ledger_entry_update(mapper, connection, target) -> None:
+    raise ValueError(
+        "SellerLedgerEntry is immutable and cannot be modified; post a compensating entry instead"
+    )
+
+
+@event.listens_for(SellerLedgerEntry, "before_delete")
+def _prevent_ledger_entry_delete(mapper, connection, target) -> None:
+    raise ValueError(
+        "SellerLedgerEntry is immutable and cannot be deleted; post a compensating entry instead"
     )
