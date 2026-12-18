@@ -1,0 +1,631 @@
+from datetime import datetime, timezone
+from decimal import Decimal
+import logging
+from math import ceil
+import uuid
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.metrics import checkout_failures_total, orders_created_total
+from app.models.business import Business
+from app.models.cart import Cart
+from app.models.cart_item import CartItem
+from app.models.inventory import Inventory
+from app.models.order import Order
+from app.models.order_item import OrderItem
+from app.models.product import Product
+from app.models.product_variant import ProductVariant
+from app.models.seller_order import SellerOrder
+from app.models.store import Store
+from app.services.inventory_reservation_service import (
+    create_reservation_for_order_item,
+    default_reservation_expiry,
+    release_reservations_for_marketplace_order,
+    release_reservations_for_seller_order,
+)
+from app.services.order_payment_service import (
+    get_order_net_paid,
+    recalculate_order_payment_status,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def generate_order_number() -> str:
+    return f"ORD-{uuid.uuid4().hex[:12].upper()}"
+
+
+def generate_seller_order_number() -> str:
+    return f"SO-{uuid.uuid4().hex[:12].upper()}"
+
+
+def recalculate_marketplace_order_status(
+    db: Session,
+    order: Order,
+    seller_orders: list[SellerOrder] | None = None,
+) -> str:
+    """Deterministically derive parent Marketplace Order fulfillment status from SellerOrders."""
+    if seller_orders is None:
+        seller_orders = (
+            db.execute(
+                select(SellerOrder)
+                .where(SellerOrder.marketplace_order_id == order.id)
+                .order_by(SellerOrder.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+
+    if not seller_orders:
+        return order.status
+
+    statuses = [so.status for so in seller_orders]
+    if all(s == "cancelled" for s in statuses):
+        order.status = "cancelled"
+        return order.status
+
+    active = [s for s in statuses if s != "cancelled"]
+    if all(s == "delivered" for s in active):
+        order.status = "delivered"
+    elif all(s == "shipped" for s in active) and len(active) == len(statuses):
+        order.status = "shipped"
+    elif any(s in {"shipped", "partially_shipped", "delivered"} for s in active):
+        order.status = "partially_fulfilled"
+    elif all(s == "processing" for s in active):
+        order.status = "processing"
+    elif any(s in {"confirmed", "processing"} for s in active):
+        order.status = "confirmed"
+    else:
+        order.status = "pending"
+
+    return order.status
+
+
+def _serialize_seller_order(so: SellerOrder, items: list[OrderItem]) -> dict:
+    return {
+        "id": so.id,
+        "marketplace_order_id": so.marketplace_order_id,
+        "seller_order_number": so.seller_order_number,
+        "business_id": so.business_id,
+        "store_id": so.store_id,
+        "currency": so.currency,
+        "subtotal": so.subtotal,
+        "shipping_fee": so.shipping_fee,
+        "discount_amount": so.discount_amount,
+        "total_amount": so.total_amount,
+        "status": so.status,
+        "items": items,
+        "created_at": so.created_at,
+        "updated_at": so.updated_at,
+    }
+
+
+def serialize_marketplace_order(db: Session, order: Order) -> dict:
+    seller_orders = (
+        db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.created_at.asc(), SellerOrder.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    items = (
+        db.execute(
+            select(OrderItem)
+            .where(OrderItem.order_id == order.id)
+            .order_by(OrderItem.created_at.asc(), OrderItem.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    items_by_so: dict[UUID | None, list[OrderItem]] = {}
+    for item in items:
+        items_by_so.setdefault(item.seller_order_id, []).append(item)
+
+    return {
+        "id": order.id,
+        "order_number": order.order_number,
+        "customer_id": order.customer_id,
+        "customer_name": order.customer_name,
+        "customer_email": order.customer_email,
+        "customer_phone": order.customer_phone,
+        "shipping_address": order.shipping_address,
+        "currency": order.currency,
+        "subtotal": order.subtotal,
+        "shipping_fee": order.shipping_fee,
+        "discount_amount": order.discount_amount,
+        "total_amount": order.total_amount,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "refund_status": order.refund_status,
+        "seller_orders": [
+            _serialize_seller_order(so, items_by_so.get(so.id, []))
+            for so in seller_orders
+        ],
+        "created_at": order.created_at,
+        "updated_at": order.updated_at,
+    }
+
+
+def checkout_marketplace_cart(
+    db: Session,
+    *,
+    cart: Cart,
+    customer_name: str,
+    customer_email: str,
+    customer_phone: str,
+    shipping_address: dict,
+    reservation_expires_at: datetime | None = None,
+) -> dict:
+    """
+    Atomically convert a multi-seller marketplace cart into 1 parent Order,
+    N SellerOrders (one per seller), OrderItems, and InventoryReservations.
+
+    Canonical lock order: Cart -> Inventory (variant_id ASC).
+    """
+    try:
+        locked_cart = db.execute(
+            select(Cart).where(Cart.id == cart.id).with_for_update()
+        ).scalar_one_or_none()
+        if not locked_cart:
+            raise ValueError("Cart not found")
+        if locked_cart.status != "active":
+            raise ValueError("Cart is no longer active")
+
+        expires_at = (
+            locked_cart.expires_at.replace(tzinfo=timezone.utc)
+            if locked_cart.expires_at.tzinfo is None
+            else locked_cart.expires_at
+        )
+        if expires_at <= datetime.now(timezone.utc):
+            locked_cart.status = "expired"
+            raise ValueError("Cart has expired")
+
+        existing_order = (
+            db.query(Order).filter(Order.cart_id == locked_cart.id).first()
+        )
+        if existing_order:
+            raise ValueError("This cart has already been checked out")
+
+        cart_items = (
+            db.query(CartItem)
+            .filter(CartItem.cart_id == locked_cart.id)
+            .order_by(CartItem.variant_id.asc())
+            .all()
+        )
+        if not cart_items:
+            raise ValueError("Cannot checkout an empty cart")
+
+        # Lock all needed Inventory rows in deterministic variant_id ASC order
+        variant_ids = [ci.variant_id for ci in cart_items]
+        inventories = (
+            db.execute(
+                select(Inventory)
+                .where(Inventory.variant_id.in_(variant_ids))
+                .order_by(Inventory.variant_id.asc())
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        inv_by_variant = {inv.variant_id: inv for inv in inventories}
+
+        seller_groups: dict[UUID, dict] = {}
+        grand_subtotal = Decimal("0.00")
+
+        for cart_item in cart_items:
+            row = (
+                db.query(ProductVariant, Product, Store, Business)
+                .join(Product, Product.id == ProductVariant.product_id)
+                .join(Store, Store.id == Product.store_id)
+                .join(Business, Business.id == Product.business_id)
+                .filter(
+                    ProductVariant.id == cart_item.variant_id,
+                    ProductVariant.status == "active",
+                    Product.status == "active",
+                    Store.status == "active",
+                    Business.status == "active",
+                    Business.approval_status == "approved",
+                )
+                .first()
+            )
+            if not row:
+                raise ValueError(
+                    "A product in your cart is no longer available"
+                )
+            variant, product, store, business = row
+
+            if business.currency.upper() != locked_cart.currency.upper():
+                raise ValueError(
+                    f"Currency mismatch for {variant.sku}: expected {locked_cart.currency}"
+                )
+
+            inventory = inv_by_variant.get(variant.id)
+            if not inventory:
+                raise ValueError(f"Insufficient stock for {variant.sku}")
+
+            available_qty = inventory.quantity_on_hand - inventory.reserved_quantity
+            if cart_item.quantity > available_qty:
+                raise ValueError(f"Insufficient stock for {variant.sku}")
+
+            if variant.price != cart_item.unit_price:
+                raise ValueError(
+                    f"Price changed for {variant.sku}. Please review your cart."
+                )
+
+            line_total = variant.price * cart_item.quantity
+            grand_subtotal += line_total
+
+            group = seller_groups.setdefault(
+                business.id,
+                {
+                    "business": business,
+                    "store": store,
+                    "subtotal": Decimal("0.00"),
+                    "entries": [],
+                },
+            )
+            group["subtotal"] += line_total
+            group["entries"].append(
+                {
+                    "product": product,
+                    "variant": variant,
+                    "inventory": inventory,
+                    "quantity": cart_item.quantity,
+                    "unit_price": variant.price,
+                    "line_total": line_total,
+                }
+            )
+
+        # Create parent Marketplace Order
+        order = Order(
+            order_number=generate_order_number(),
+            business_id=None,
+            store_id=None,
+            cart_id=locked_cart.id,
+            customer_id=locked_cart.customer_id,
+            customer_name=customer_name,
+            customer_email=str(customer_email).strip().lower(),
+            customer_phone=customer_phone,
+            shipping_address=shipping_address,
+            currency=locked_cart.currency.upper(),
+            subtotal=grand_subtotal,
+            shipping_fee=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            total_amount=grand_subtotal,
+            status="pending",
+            payment_status="unpaid",
+            refund_status="none",
+        )
+        db.add(order)
+        db.flush()
+
+        res_expiry = reservation_expires_at or default_reservation_expiry()
+
+        # Create SellerOrders, OrderItems, and InventoryReservations
+        for business_id, group in seller_groups.items():
+            so_subtotal = group["subtotal"]
+            seller_order = SellerOrder(
+                marketplace_order_id=order.id,
+                seller_order_number=generate_seller_order_number(),
+                business_id=business_id,
+                store_id=group["store"].id,
+                currency=order.currency,
+                subtotal=so_subtotal,
+                shipping_fee=Decimal("0.00"),
+                discount_amount=Decimal("0.00"),
+                total_amount=so_subtotal,
+                status="pending",
+            )
+            db.add(seller_order)
+            db.flush()
+
+            for entry in group["entries"]:
+                product = entry["product"]
+                variant = entry["variant"]
+                order_item = OrderItem(
+                    order_id=order.id,
+                    seller_order_id=seller_order.id,
+                    product_id=product.id,
+                    variant_id=variant.id,
+                    product_name=product.name,
+                    variant_name=variant.name,
+                    sku=variant.sku,
+                    quantity=entry["quantity"],
+                    unit_price=entry["unit_price"],
+                    line_total=entry["line_total"],
+                )
+                db.add(order_item)
+                db.flush()
+
+                create_reservation_for_order_item(
+                    db,
+                    inventory=entry["inventory"],
+                    order_item=order_item,
+                    marketplace_order_id=order.id,
+                    seller_order_id=seller_order.id,
+                    expires_at=res_expiry,
+                )
+
+        locked_cart.status = "converted"
+        db.commit()
+        db.refresh(order)
+        orders_created_total.inc()
+
+        return serialize_marketplace_order(db, order)
+    except Exception:
+        checkout_failures_total.inc()
+        db.rollback()
+        raise
+
+
+def list_customer_orders(
+    db: Session,
+    *,
+    customer_id: UUID,
+    page: int = 1,
+    page_size: int = 10,
+) -> dict:
+    """List marketplace orders belonging to a specific customer."""
+    query = db.query(Order).filter(Order.customer_id == customer_id)
+    total = query.count()
+    total_pages = ceil(total / page_size) if total else 0
+    skip = (page - 1) * page_size
+    if total == 0 or skip >= total:
+        return {
+            "items": [],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }
+    orders = (
+        query.order_by(Order.created_at.desc(), Order.id.desc())
+        .offset(skip)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "items": [serialize_marketplace_order(db, o) for o in orders],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+def get_customer_order_by_id(
+    db: Session,
+    *,
+    customer_id: UUID,
+    order_id: UUID,
+) -> dict:
+    order = (
+        db.query(Order)
+        .filter(Order.id == order_id, Order.customer_id == customer_id)
+        .first()
+    )
+    if not order:
+        raise ValueError("Order not found")
+    return serialize_marketplace_order(db, order)
+
+
+def lookup_guest_order(
+    db: Session,
+    *,
+    order_number: str,
+    customer_email: str,
+) -> dict:
+    order = (
+        db.query(Order)
+        .filter(
+            Order.order_number == order_number.strip().upper(),
+            Order.customer_email == customer_email.strip().lower(),
+        )
+        .first()
+    )
+    if not order:
+        raise ValueError("Order not found")
+    return serialize_marketplace_order(db, order)
+
+
+def cancel_customer_unpaid_order(
+    db: Session,
+    *,
+    customer_id: UUID,
+    order_id: UUID,
+) -> dict:
+    """Allow a customer to cancel their unpaid pending marketplace order."""
+    try:
+        order = db.execute(
+            select(Order)
+            .where(Order.id == order_id, Order.customer_id == customer_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if not order:
+            raise ValueError("Order not found")
+        if order.payment_status != "unpaid" or order.status != "pending":
+            raise ValueError("Only unpaid pending orders can be cancelled here")
+
+        seller_orders = db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.id.asc())
+            .with_for_update()
+        ).scalars().all()
+
+        release_reservations_for_marketplace_order(
+            db, order.id, release_status="released"
+        )
+        for so in seller_orders:
+            if so.status == "pending":
+                so.status = "cancelled"
+        recalculate_marketplace_order_status(db, order, seller_orders)
+        db.commit()
+        db.refresh(order)
+        return serialize_marketplace_order(db, order)
+    except Exception:
+        db.rollback()
+        raise
+
+
+def list_seller_orders(
+    db: Session,
+    *,
+    business_id: UUID,
+    status: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> dict:
+    """List child SellerOrders isolated to a single seller business."""
+    query = db.query(SellerOrder).filter(SellerOrder.business_id == business_id)
+    if status:
+        query = query.filter(SellerOrder.status == status)
+    total = query.count()
+    total_pages = ceil(total / page_size) if total else 0
+    skip = (page - 1) * page_size
+    if total == 0 or skip >= total:
+        return {
+            "items": [],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }
+    sos = (
+        query.order_by(SellerOrder.created_at.desc(), SellerOrder.id.desc())
+        .offset(skip)
+        .limit(page_size)
+        .all()
+    )
+    so_ids = [so.id for so in sos]
+    items = (
+        db.query(OrderItem)
+        .filter(OrderItem.seller_order_id.in_(so_ids))
+        .all()
+    )
+    items_by_so: dict[UUID, list[OrderItem]] = {}
+    for item in items:
+        items_by_so.setdefault(item.seller_order_id, []).append(item)
+
+    return {
+        "items": [_serialize_seller_order(so, items_by_so.get(so.id, [])) for so in sos],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+def get_seller_order_by_id(
+    db: Session,
+    *,
+    business_id: UUID,
+    seller_order_id: UUID,
+) -> dict:
+    so = (
+        db.query(SellerOrder)
+        .filter(
+            SellerOrder.id == seller_order_id,
+            SellerOrder.business_id == business_id,
+        )
+        .first()
+    )
+    if not so:
+        raise ValueError("Seller order not found")
+    items = (
+        db.query(OrderItem)
+        .filter(OrderItem.seller_order_id == so.id)
+        .all()
+    )
+    return _serialize_seller_order(so, items)
+
+
+SELLER_ORDER_TRANSITIONS = {
+    "pending": {"confirmed", "cancelled"},
+    "confirmed": {"processing", "cancelled"},
+    "processing": {"cancelled"},
+    "partially_shipped": set(),
+    "shipped": set(),
+    "delivered": set(),
+    "cancelled": set(),
+}
+
+
+def update_seller_order_status(
+    db: Session,
+    *,
+    business_id: UUID,
+    seller_order_id: UUID,
+    new_status: str,
+) -> dict:
+    """
+    Transition a single SellerOrder's status without affecting sibling SellerOrders.
+
+    Canonical lock order: Order -> SellerOrder (id ASC).
+    """
+    try:
+        so_hint = db.execute(
+            select(SellerOrder.id, SellerOrder.marketplace_order_id).where(
+                SellerOrder.id == seller_order_id,
+                SellerOrder.business_id == business_id,
+            )
+        ).one_or_none()
+        if not so_hint:
+            raise ValueError("Seller order not found")
+
+        order = db.execute(
+            select(Order)
+            .where(Order.id == so_hint.marketplace_order_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if not order:
+            raise ValueError("Marketplace order not found")
+
+        seller_orders = db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.id.asc())
+            .with_for_update()
+        ).scalars().all()
+        so = next((s for s in seller_orders if s.id == seller_order_id), None)
+        if not so:
+            raise ValueError("Seller order not found")
+
+        if new_status in {"confirmed", "processing"}:
+            recalculate_order_payment_status(db, order)
+            net_paid = get_order_net_paid(db, order)
+            if net_paid < Decimal(str(order.total_amount)):
+                raise ValueError(
+                    f"Cannot move seller order to {new_status}. "
+                    f"Outstanding amount: {order.total_amount - net_paid}"
+                )
+
+        allowed = SELLER_ORDER_TRANSITIONS.get(so.status, set())
+        if new_status not in allowed:
+            raise ValueError(
+                f"Cannot change seller order status from {so.status} to {new_status}"
+            )
+
+        if new_status == "cancelled":
+            release_reservations_for_seller_order(
+                db, so.id, release_status="released"
+            )
+
+        so.status = new_status
+        recalculate_marketplace_order_status(db, order, seller_orders)
+        db.commit()
+        db.refresh(so)
+
+        items = (
+            db.query(OrderItem)
+            .filter(OrderItem.seller_order_id == so.id)
+            .all()
+        )
+        return _serialize_seller_order(so, items)
+    except Exception:
+        db.rollback()
+        raise

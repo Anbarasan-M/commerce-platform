@@ -31,6 +31,8 @@ class CartItemResponse(BaseModel):
 
     id: UUID
     variant_id: UUID
+    business_id: UUID | None = None
+    store_id: UUID | None = None
     quantity: int
     unit_price: Decimal
     line_total: Decimal
@@ -42,13 +44,14 @@ class CartResponse(BaseModel):
 
     id: UUID
 
-    business_id: UUID
-    store_id: UUID
+    business_id: UUID | None = None
+    store_id: UUID | None = None
 
     customer_id: UUID | None
     session_id: UUID
 
     status: str
+    currency: str = "INR"
     expires_at: datetime
 
     items: list[CartItemResponse]

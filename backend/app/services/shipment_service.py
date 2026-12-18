@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.seller_order import SellerOrder
 from app.models.shipment import (
     Shipment,
     ShipmentItem,
@@ -16,8 +17,8 @@ from app.schemas.shipment import ShipmentCreate
 
 from datetime import datetime, timezone
 
-from app.models.inventory import Inventory
-from app.models.inventory_movement import InventoryMovement
+from app.services.inventory_reservation_service import consume_inventory_for_order_item
+from app.services.marketplace_order_service import recalculate_marketplace_order_status
 from app.services.pagination import (
     apply_sorting,
     build_paginated_response,
@@ -57,21 +58,46 @@ def create_shipment(
     shipment_data: ShipmentCreate,
 ):
     try:
-        # 1. Lock the order.
-        order = db.execute(
-            select(Order)
-            .where(
-                Order.id == order_id,
-                Order.business_id == business_id,
+        # 1. Resolve SellerOrder (supports either SellerOrder.id or legacy Order.id).
+        so_hint = db.execute(
+            select(SellerOrder.id, SellerOrder.marketplace_order_id).where(
+                SellerOrder.business_id == business_id,
+                (SellerOrder.id == order_id)
+                | (SellerOrder.marketplace_order_id == order_id),
             )
-            .with_for_update()
-        ).scalar_one_or_none()
+        ).one_or_none()
+
+        order = None
+        seller_order = None
+        if so_hint is not None:
+            order = db.execute(
+                select(Order)
+                .where(Order.id == so_hint.marketplace_order_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            seller_order = db.execute(
+                select(SellerOrder)
+                .where(SellerOrder.id == so_hint.id)
+                .with_for_update()
+            ).scalar_one_or_none()
+        else:
+            order = db.execute(
+                select(Order)
+                .where(
+                    Order.id == order_id,
+                    Order.business_id == business_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
 
         if not order:
             raise ValueError("Order not found")
 
-        # 2. Validate order status.
-        if order.status != "processing":
+        # 2. Validate fulfillment status.
+        current_fulfillment_status = (
+            seller_order.status if seller_order is not None else order.status
+        )
+        if current_fulfillment_status not in {"processing", "partially_shipped"}:
             raise ValueError(
                 "Shipments can only be created for orders "
                 "in processing status"
@@ -89,10 +115,15 @@ def create_shipment(
             )
 
         # 4. Fetch and lock order items.
+        item_scope = (
+            OrderItem.seller_order_id == seller_order.id
+            if seller_order is not None
+            else OrderItem.order_id == order.id
+        )
         order_items = db.execute(
             select(OrderItem)
             .where(
-                OrderItem.order_id == order.id,
+                item_scope,
                 OrderItem.id.in_(requested_item_ids),
             )
             .with_for_update()
@@ -147,6 +178,7 @@ def create_shipment(
         shipment = Shipment(
             business_id=business_id,
             order_id=order.id,
+            seller_order_id=seller_order.id if seller_order is not None else None,
             shipment_number=generate_shipment_number(),
             carrier=shipment_data.carrier,
             shipping_method=shipment_data.shipping_method,
@@ -213,18 +245,26 @@ def update_shipment_status(
         if not shipment:
             raise ValueError("Shipment not found")
 
-        # 2. Lock the order first.
+        # 2. Lock in canonical order: Order -> SellerOrder -> Shipment.
         order = db.execute(
             select(Order)
-            .where(
-                Order.id == shipment.order_id,
-                Order.business_id == business_id,
-            )
+            .where(Order.id == shipment.order_id)
             .with_for_update()
         ).scalar_one_or_none()
 
         if not order:
             raise ValueError("Order not found")
+
+        seller_order = None
+        if shipment.seller_order_id is not None:
+            seller_order = db.execute(
+                select(SellerOrder)
+                .where(
+                    SellerOrder.id == shipment.seller_order_id,
+                    SellerOrder.business_id == business_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
 
         # 3. Lock and reload shipment.
         shipment = db.execute(
@@ -246,8 +286,10 @@ def update_shipment_status(
                 f"{current_status} to {new_status}"
             )
 
-        # 4. Handle inventory when shipment leaves the warehouse.
+        # 4. Handle inventory when shipment leaves the warehouse (idempotent guard).
         if new_status == "shipped":
+            if shipment.inventory_consumed:
+                raise ValueError("Inventory already consumed for this shipment")
 
             shipment_items = db.execute(
                 select(ShipmentItem)
@@ -273,7 +315,6 @@ def update_shipment_status(
             }
 
             for shipment_item in shipment_items:
-
                 order_item = order_items_by_id.get(
                     shipment_item.order_item_id
                 )
@@ -283,50 +324,14 @@ def update_shipment_status(
                         "Invalid order item in shipment"
                     )
 
-                if order_item.variant_id is None:
-                    raise ValueError(
-                        f"Product variant unavailable for "
-                        f"{order_item.product_name}"
-                    )
-
-                inventory = db.execute(
-                    select(Inventory)
-                    .where(
-                        Inventory.variant_id == order_item.variant_id
-                    )
-                    .with_for_update()
-                ).scalar_one_or_none()
-
-                if not inventory:
-                    raise ValueError(
-                        f"Inventory not found for "
-                        f"{order_item.product_name}"
-                    )
-
-                if inventory.reserved_quantity < shipment_item.quantity:
-                    raise ValueError(
-                        "Insufficient reserved inventory"
-                    )
-
-                if inventory.quantity_on_hand < shipment_item.quantity:
-                    raise ValueError(
-                        "Insufficient physical inventory"
-                    )
-
-                inventory.quantity_on_hand -= shipment_item.quantity
-                inventory.reserved_quantity -= shipment_item.quantity
-
-                db.add(
-                    InventoryMovement(
-                        inventory_id=inventory.id,
-                        movement_type="sale",
-                        quantity_change=-shipment_item.quantity,
-                        quantity_after=inventory.quantity_on_hand,
-                        reason=(
-                            f"Shipment {shipment.shipment_number} shipped"
-                        ),
-                    )
+                consume_inventory_for_order_item(
+                    db,
+                    order_item=order_item,
+                    quantity_to_consume=shipment_item.quantity,
+                    reason=f"Shipment {shipment.shipment_number} shipped",
                 )
+
+            shipment.inventory_consumed = True
 
             shipment.shipped_at = datetime.now(timezone.utc)
 
@@ -347,79 +352,122 @@ def update_shipment_status(
             )
         )
 
-        # 8. Update order status when all ordered quantities are delivered.
-        if new_status == "delivered" and order.status == "shipped":
+        # 8. Update seller_order / order fulfillment status.
+        if seller_order is not None:
             db.flush()
-
-            order_items = db.execute(
-                select(OrderItem).where(
-                    OrderItem.order_id == order.id
-                )
+            so_items = db.execute(
+                select(OrderItem).where(OrderItem.seller_order_id == seller_order.id)
             ).scalars().all()
 
-            all_delivered = True
-
-            for order_item in order_items:
-                delivered_quantity = db.execute(
-                    select(
-                        func.coalesce(
-                            func.sum(ShipmentItem.quantity),
-                            0,
+            if new_status == "shipped":
+                all_shipped = True
+                for oi in so_items:
+                    shipped_qty = db.execute(
+                        select(func.coalesce(func.sum(ShipmentItem.quantity), 0))
+                        .join(Shipment, Shipment.id == ShipmentItem.shipment_id)
+                        .where(
+                            ShipmentItem.order_item_id == oi.id,
+                            Shipment.status.in_(
+                                ("shipped", "in_transit", "out_for_delivery", "delivered")
+                            ),
                         )
-                    )
-                    .join(
-                        Shipment,
-                        Shipment.id == ShipmentItem.shipment_id,
-                    )
-                    .where(
-                        ShipmentItem.order_item_id == order_item.id,
-                        Shipment.order_id == order.id,
-                        Shipment.status == "delivered",
-                    )
-                ).scalar_one()
+                    ).scalar_one()
+                    if shipped_qty < oi.quantity:
+                        all_shipped = False
+                        break
+                seller_order.status = "shipped" if all_shipped else "partially_shipped"
+                recalculate_marketplace_order_status(db, order)
 
-                if delivered_quantity < order_item.quantity:
-                    all_delivered = False
-                    break
-
-            if all_delivered:
-                order.status = "delivered"
-
-        # 9. Update order status if all quantities are shipped.
-        if new_status == "shipped":
-
-            order_items = db.execute(
-                select(OrderItem)
-                .where(OrderItem.order_id == order.id)
-            ).scalars().all()
-
-            all_shipped = True
-
-            for order_item in order_items:
-
-                shipped_quantity = db.execute(
-                    select(
-                        func.coalesce(
-                            func.sum(ShipmentItem.quantity),
-                            0,
+            elif new_status == "delivered":
+                all_delivered = True
+                for oi in so_items:
+                    delivered_qty = db.execute(
+                        select(func.coalesce(func.sum(ShipmentItem.quantity), 0))
+                        .join(Shipment, Shipment.id == ShipmentItem.shipment_id)
+                        .where(
+                            ShipmentItem.order_item_id == oi.id,
+                            Shipment.status == "delivered",
                         )
-                    )
-                    .join(
-                        Shipment,
-                        Shipment.id == ShipmentItem.shipment_id,
-                    )
-                    .where(
-                        ShipmentItem.order_item_id == order_item.id,
-                        Shipment.status != "cancelled",
-                    )
-                ).scalar_one()
+                    ).scalar_one()
+                    if delivered_qty < oi.quantity:
+                        all_delivered = False
+                        break
+                if all_delivered:
+                    seller_order.status = "delivered"
+                    recalculate_marketplace_order_status(db, order)
+        else:
+            # Legacy order status update
+            if new_status == "delivered" and order.status == "shipped":
+                db.flush()
 
-                if shipped_quantity < order_item.quantity:
-                    all_shipped = False
-                    break
+                order_items = db.execute(
+                    select(OrderItem).where(
+                        OrderItem.order_id == order.id
+                    )
+                ).scalars().all()
 
-            if all_shipped:
-                order.status = "shipped"
+                all_delivered = True
+
+                for order_item in order_items:
+                    delivered_quantity = db.execute(
+                        select(
+                            func.coalesce(
+                                func.sum(ShipmentItem.quantity),
+                                0,
+                            )
+                        )
+                        .join(
+                            Shipment,
+                            Shipment.id == ShipmentItem.shipment_id,
+                        )
+                        .where(
+                            ShipmentItem.order_item_id == order_item.id,
+                            Shipment.order_id == order.id,
+                            Shipment.status == "delivered",
+                        )
+                    ).scalar_one()
+
+                    if delivered_quantity < order_item.quantity:
+                        all_delivered = False
+                        break
+
+                if all_delivered:
+                    order.status = "delivered"
+
+            if new_status == "shipped":
+
+                order_items = db.execute(
+                    select(OrderItem)
+                    .where(OrderItem.order_id == order.id)
+                ).scalars().all()
+
+                all_shipped = True
+
+                for order_item in order_items:
+
+                    shipped_quantity = db.execute(
+                        select(
+                            func.coalesce(
+                                func.sum(ShipmentItem.quantity),
+                                0,
+                            )
+                        )
+                        .join(
+                            Shipment,
+                            Shipment.id == ShipmentItem.shipment_id,
+                        )
+                        .where(
+                            ShipmentItem.order_item_id == order_item.id,
+                            Shipment.status != "cancelled",
+                        )
+                    ).scalar_one()
+
+                    if shipped_quantity < order_item.quantity:
+                        all_shipped = False
+                        break
+
+                if all_shipped:
+                    order.status = "shipped"
 
         db.commit()
 

@@ -56,6 +56,12 @@ class Return(Base):
         nullable=False,
     )
 
+    seller_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("seller_orders.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
     return_number: Mapped[str] = mapped_column(
         String(50),
         nullable=False,
@@ -112,6 +118,7 @@ class Return(Base):
     )
 
     order = relationship("Order", back_populates="returns")
+    seller_order = relationship("SellerOrder", back_populates="returns")
 
     items = relationship(
         "ReturnItem",

@@ -111,3 +111,62 @@ class OrderStatusUpdate(BaseModel):
 
 class OrderListResponse(PaginatedResponse[OrderResponse]):
     pass
+
+
+class SellerOrderResponse(BaseModel):
+    id: UUID
+    marketplace_order_id: UUID
+    seller_order_number: str
+    business_id: UUID
+    store_id: UUID
+    currency: str
+    subtotal: Decimal
+    shipping_fee: Decimal
+    discount_amount: Decimal
+    total_amount: Decimal
+    status: str
+    items: list[OrderItemResponse] = []
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class SellerOrderListResponse(PaginatedResponse[SellerOrderResponse]):
+    pass
+
+
+class SellerOrderStatusUpdate(BaseModel):
+    status: Literal["confirmed", "processing", "cancelled"]
+
+
+class MarketplaceOrderResponse(BaseModel):
+    id: UUID
+    order_number: str
+    customer_id: UUID | None = None
+    customer_name: str
+    customer_email: str
+    customer_phone: str
+    shipping_address: dict
+    currency: str
+    subtotal: Decimal
+    shipping_fee: Decimal
+    discount_amount: Decimal
+    total_amount: Decimal
+    status: str
+    payment_status: str
+    refund_status: str
+    seller_orders: list[SellerOrderResponse] = []
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class MarketplaceOrderListResponse(PaginatedResponse[MarketplaceOrderResponse]):
+    pass
+
+
+class GuestOrderLookupRequest(BaseModel):
+    order_number: str = Field(min_length=3, max_length=50)
+    customer_email: EmailStr

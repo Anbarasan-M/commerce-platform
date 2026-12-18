@@ -72,7 +72,8 @@ def create_product(
             db.query(Category)
             .filter(
                 Category.id.in_(category_ids),
-                Category.business_id == business_id,
+                (Category.business_id == business_id)
+                | (Category.business_id.is_(None)),
                 Category.status == "active"
             )
             .all()
@@ -149,7 +150,8 @@ def get_business_products(
             db.query(Category)
             .filter(
                 Category.id == category_id,
-                Category.business_id == business_id,
+                (Category.business_id == business_id)
+                | (Category.business_id.is_(None)),
                 Category.status == "active"
             )
             .first()
@@ -303,7 +305,8 @@ def update_product(
                 db.query(Category)
                 .filter(
                     Category.id.in_(unique_category_ids),
-                    Category.business_id == business_id,
+                    (Category.business_id == business_id)
+                | (Category.business_id.is_(None)),
                     Category.status == "active"
                 )
                 .all()

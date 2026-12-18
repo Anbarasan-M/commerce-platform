@@ -82,16 +82,16 @@ class Order(Base):
         nullable=False
     )
 
-    business_id: Mapped[uuid.UUID] = mapped_column(
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("businesses.id", ondelete="CASCADE"),
-        nullable=False
+        nullable=True
     )
 
-    store_id: Mapped[uuid.UUID] = mapped_column(
+    store_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("stores.id", ondelete="CASCADE"),
-        nullable=False
+        nullable=True
     )
 
     cart_id: Mapped[uuid.UUID] = mapped_column(
@@ -124,6 +124,12 @@ class Order(Base):
     shipping_address: Mapped[dict] = mapped_column(
         JSON,
         nullable=False
+    )
+
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="INR",
     )
 
     subtotal: Mapped[Decimal] = mapped_column(
@@ -160,6 +166,12 @@ class Order(Base):
         default="unpaid"
     )
 
+    refund_status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="none",
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -181,4 +193,9 @@ class Order(Base):
     returns = relationship(
         "Return",
         back_populates="order",
+    )
+
+    seller_orders = relationship(
+        "SellerOrder",
+        back_populates="marketplace_order",
     )

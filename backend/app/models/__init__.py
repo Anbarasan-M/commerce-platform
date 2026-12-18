@@ -9,10 +9,12 @@ from app.models.product_category import ProductCategory
 from app.models.product_variant import ProductVariant
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
+from app.models.inventory_reservation import InventoryReservation
 from app.models.customer import Customer
 from app.models.cart import Cart
 from app.models.cart_item import CartItem
 from app.models.order import Order
+from app.models.seller_order import SellerOrder
 from app.models.order_item import OrderItem
 from app.models.payment import Payment
 from app.models.payment_webhook_event import PaymentWebhookEvent

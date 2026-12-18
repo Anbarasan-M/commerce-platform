@@ -56,7 +56,8 @@ class CustomerUpdate(BaseModel):
 class CustomerResponse(BaseModel):
 
     id: UUID
-    business_id: UUID
+    business_id: UUID | None = None
+    user_id: UUID | None = None
 
     first_name: str
     last_name: str
@@ -70,3 +71,9 @@ class CustomerResponse(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class MarketplaceCustomerUpdate(BaseModel):
+    first_name: str | None = Field(default=None, min_length=1, max_length=100)
+    last_name: str | None = Field(default=None, min_length=1, max_length=100)
+    phone: str | None = Field(default=None, max_length=30)

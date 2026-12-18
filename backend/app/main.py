@@ -19,6 +19,10 @@ from app.core.metrics import (
 )
 from app.api.auth import router as auth_router
 from app.api.admin_sellers import router as admin_sellers_router
+from app.api.admin_categories import router as admin_categories_router
+from app.api.marketplace_catalog import router as marketplace_catalog_router
+from app.api.marketplace_customers import router as marketplace_customers_router
+from app.api.marketplace_carts import router as marketplace_carts_router
 from app.api.businesses import router as businesses_router
 from app.api.stores import router as stores_router
 from app.api.categories import router as categories_router
@@ -27,6 +31,8 @@ from app.api.product_variants import router as product_variants_router
 from app.api.inventory import router as inventory_router
 from app.api.customers import router as customers_router
 from app.api.carts import router as carts_router
+from app.api.marketplace_orders import router as marketplace_orders_router
+from app.api.seller_orders import router as seller_orders_router
 from app.api import orders
 from app.api.payments import router as payments_router
 from app.api.payment_webhooks import router as payment_webhooks_router
@@ -137,6 +143,10 @@ async def request_logging_middleware(request: Request, call_next):
 app.include_router(shipments_router)
 app.include_router(auth_router)
 app.include_router(admin_sellers_router)
+app.include_router(admin_categories_router)
+app.include_router(marketplace_catalog_router)
+app.include_router(marketplace_customers_router)
+app.include_router(marketplace_carts_router)
 app.include_router(businesses_router)
 app.include_router(stores_router)
 app.include_router(categories_router)
@@ -145,6 +155,8 @@ app.include_router(product_variants_router)
 app.include_router(inventory_router)
 app.include_router(customers_router)
 app.include_router(carts_router)
+app.include_router(marketplace_orders_router)
+app.include_router(seller_orders_router)
 app.include_router(orders.router)
 app.include_router(payments_router)
 app.include_router(payment_webhooks_router)

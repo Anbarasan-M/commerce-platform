@@ -18,7 +18,7 @@ class CategoryUpdate(BaseModel):
 
 class CategoryResponse(BaseModel):
     id: UUID
-    business_id: UUID
+    business_id: UUID | None
     parent_id: UUID | None
     name: str
     slug: str

@@ -20,8 +20,15 @@ from app.models.product_variant import ProductVariant
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
 from app.models.payment import Payment
+from app.models.seller_order import SellerOrder
 
 from app.schemas.refund import RefundCreate
+
+from app.services.inventory_reservation_service import (
+    consume_inventory_for_order_item,
+    create_reservation_for_order_item,
+    release_reservations_for_marketplace_order,
+)
 
 from app.services.order_payment_service import (
     get_order_net_paid,
@@ -101,6 +108,7 @@ def checkout_cart(
             raise ValueError("Cannot checkout an empty cart")
 
         order_items = []
+        inv_by_variant = {}
 
         subtotal = Decimal("0.00")
 
@@ -177,6 +185,7 @@ def checkout_cart(
             # Reserve stock.
 
             inventory.reserved_quantity += cart_item.quantity
+            inv_by_variant[variant.id] = inventory
 
             # Prepare order item snapshot.
 
@@ -234,11 +243,38 @@ def checkout_cart(
 
         db.flush()
 
-        # 7. Attach order items.
+        seller_order = SellerOrder(
+            marketplace_order_id=order.id,
+            seller_order_number=f"SO-{order.order_number}"[:50],
+            business_id=locked_cart.business_id,
+            store_id=locked_cart.store_id,
+            currency=order.currency,
+            subtotal=order.subtotal,
+            shipping_fee=order.shipping_fee,
+            discount_amount=order.discount_amount,
+            total_amount=order.total_amount,
+            status="pending",
+        )
+        db.add(seller_order)
+        db.flush()
 
+        # 7. Attach order items & inventory reservations.
         for item in order_items:
             item.order_id = order.id
+            item.seller_order_id = seller_order.id
             db.add(item)
+            db.flush()
+            if item.variant_id is not None:
+                inv = inv_by_variant[item.variant_id]
+                # inventory.reserved_quantity was already incremented above
+                inv.reserved_quantity -= item.quantity
+                create_reservation_for_order_item(
+                    db,
+                    inventory=inv,
+                    order_item=item,
+                    marketplace_order_id=order.id,
+                    seller_order_id=seller_order.id,
+                )
 
         # 8. Convert cart.
 
@@ -486,35 +522,23 @@ def update_order_status(
             )
         ).scalars().all()
 
-        # Cancellation: release previously reserved stock.
+        # Cancellation: release previously reserved stock idempotently.
         if new_status == "cancelled":
-
-            for item in order_items:
-
-                if item.variant_id is None:
-                    continue
-
-                inventory = db.execute(
-                    select(Inventory)
-                    .where(
-                        Inventory.variant_id == item.variant_id
-                    )
-                    .with_for_update()
-                ).scalar_one_or_none()
-
-                if not inventory:
-                    raise ValueError(
-                        f"Inventory not found for variant "
-                        f"{item.variant_id}"
-                    )
-
-                if inventory.reserved_quantity < item.quantity:
-                    raise ValueError(
-                        "Reserved inventory is insufficient "
-                        "to cancel this order"
-                    )
-
-                inventory.reserved_quantity -= item.quantity
+            released = release_reservations_for_marketplace_order(
+                db, order.id, release_status="released"
+            )
+            if released == 0:
+                # Fallback for legacy pre-migration orders without InventoryReservation
+                for item in order_items:
+                    if item.variant_id is None:
+                        continue
+                    inventory = db.execute(
+                        select(Inventory)
+                        .where(Inventory.variant_id == item.variant_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                    if inventory and inventory.reserved_quantity >= item.quantity:
+                        inventory.reserved_quantity -= item.quantity
 
             # Lock all payments belonging to this order.
             payments = db.execute(
@@ -549,54 +573,24 @@ def update_order_status(
 
         # Shipping: deduct stock and release its reservation.
         if new_status == "shipped":
-
             for item in order_items:
-
-                if item.variant_id is None:
-                    raise ValueError(
-                        "Cannot ship an order containing "
-                        "a deleted product variant"
-                    )
-
-                inventory = db.execute(
-                    select(Inventory)
-                    .where(
-                        Inventory.variant_id == item.variant_id
-                    )
-                    .with_for_update()
-                ).scalar_one_or_none()
-
-                if not inventory:
-                    raise ValueError(
-                        f"Inventory not found for variant "
-                        f"{item.variant_id}"
-                    )
-
-                if inventory.reserved_quantity < item.quantity:
-                    raise ValueError(
-                        "Reserved inventory is insufficient"
-                    )
-
-                if inventory.quantity_on_hand < item.quantity:
-                    raise ValueError(
-                        "Available inventory is insufficient"
-                    )
-
-                inventory.quantity_on_hand -= item.quantity
-                inventory.reserved_quantity -= item.quantity
-
-                # Record the physical stock movement.
-                movement = InventoryMovement(
-                    inventory_id=inventory.id,
-                    movement_type="sale",
-                    quantity_change=-item.quantity,
-                    quantity_after=inventory.quantity_on_hand,
+                consume_inventory_for_order_item(
+                    db,
+                    order_item=item,
+                    quantity_to_consume=item.quantity,
                     reason=f"Order {order.order_number} shipped",
                 )
 
-                db.add(movement)
-
         order.status = new_status
+        # Sync 1:1 SellerOrder status if present
+        so = db.execute(
+            select(SellerOrder).where(
+                SellerOrder.marketplace_order_id == order.id,
+                SellerOrder.business_id == business_id,
+            )
+        ).scalar_one_or_none()
+        if so is not None:
+            so.status = new_status
 
         # Commit order cancellation, inventory release,
         # and refund records together.

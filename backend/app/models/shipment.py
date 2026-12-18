@@ -1,6 +1,7 @@
 import uuid
 
 from sqlalchemy import (
+    Boolean,
     String,
     Text,
     Integer,
@@ -49,6 +50,18 @@ class Shipment(Base):
         UUID(as_uuid=True),
         ForeignKey("orders.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+
+    seller_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("seller_orders.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    inventory_consumed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
     )
 
     shipment_number: Mapped[str] = mapped_column(
@@ -112,6 +125,7 @@ class Shipment(Base):
 
     # Relationships
     order = relationship("Order", back_populates="shipments")
+    seller_order = relationship("SellerOrder", back_populates="shipments")
 
     items = relationship(
         "ShipmentItem",

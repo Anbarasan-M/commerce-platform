@@ -15,7 +15,7 @@ from sqlalchemy import (
     func,
 )
 
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
 
@@ -41,6 +41,10 @@ class OrderItem(Base):
             "ix_order_items_order_id",
             "order_id",
         ),
+        Index(
+            "ix_order_items_seller_order_id",
+            "seller_order_id",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -53,6 +57,12 @@ class OrderItem(Base):
         Uuid(as_uuid=True),
         ForeignKey("orders.id", ondelete="CASCADE"),
         nullable=False
+    )
+
+    seller_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("seller_orders.id", ondelete="CASCADE"),
+        nullable=True,
     )
 
     product_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -102,3 +112,5 @@ class OrderItem(Base):
         server_default=func.now(),
         nullable=False
     )
+
+    seller_order = relationship("SellerOrder", back_populates="items")

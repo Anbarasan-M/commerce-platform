@@ -56,6 +56,18 @@ class CartItem(Base):
         nullable=False
     )
 
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("businesses.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    store_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("stores.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
     quantity: Mapped[int] = mapped_column(
         Integer,
         nullable=False

@@ -30,6 +30,11 @@ class Cart(Base):
             "session_id",
             unique=True
         ),
+        Index(
+            "ix_carts_customer_status",
+            "customer_id",
+            "status",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -38,16 +43,16 @@ class Cart(Base):
         default=uuid.uuid4
     )
 
-    business_id: Mapped[uuid.UUID] = mapped_column(
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("businesses.id", ondelete="CASCADE"),
-        nullable=False
+        nullable=True
     )
 
-    store_id: Mapped[uuid.UUID] = mapped_column(
+    store_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("stores.id", ondelete="CASCADE"),
-        nullable=False
+        nullable=True
     )
 
     customer_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -65,6 +70,12 @@ class Cart(Base):
         String(20),
         nullable=False,
         default="active"
+    )
+
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="INR",
     )
 
     expires_at: Mapped[datetime] = mapped_column(
