@@ -1,6 +1,8 @@
+from datetime import datetime
+from decimal import Decimal
 import uuid
 
-from sqlalchemy import String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -9,6 +11,17 @@ from app.database.base import Base
 
 class Business(Base):
     __tablename__ = "businesses"
+
+    __table_args__ = (
+        CheckConstraint(
+            "approval_status IN ('pending', 'approved', 'suspended', 'rejected')",
+            name="ck_business_approval_status_valid",
+        ),
+        CheckConstraint(
+            "default_commission_rate IS NULL OR (default_commission_rate >= 0 AND default_commission_rate <= 1)",
+            name="ck_business_commission_rate_range",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -59,4 +72,31 @@ class Business(Base):
         String(20),
         nullable=False,
         default="active"
+    )
+
+    approval_status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="pending",
+    )
+
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    rejection_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    default_commission_rate: Mapped[Decimal | None] = mapped_column(
+        Numeric(5, 4),
+        nullable=True,
     )

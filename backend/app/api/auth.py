@@ -66,7 +66,10 @@ def login_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    access_token = create_access_token(str(user.id))
+    access_token = create_access_token(
+        str(user.id),
+        roles=user.role_names,
+    )
 
     return {
         "access_token": access_token,

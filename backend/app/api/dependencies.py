@@ -76,6 +76,25 @@ def get_current_user(
     return user
 
 
+def require_platform_role(allowed_roles: list[str] | tuple[str, ...]):
+    """Require the authenticated user to hold at least one of the given platform roles."""
+
+    def platform_role_checker(
+        current_user: User = Depends(get_current_user),
+    ) -> User:
+        if not any(role in allowed_roles for role in current_user.role_names):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to perform this action",
+            )
+        return current_user
+
+    return platform_role_checker
+
+
+require_marketplace_admin = require_platform_role(["MARKETPLACE_ADMIN"])
+
+
 def get_current_business_membership(
     business_id: UUID,
     current_user: User = Depends(get_current_user),

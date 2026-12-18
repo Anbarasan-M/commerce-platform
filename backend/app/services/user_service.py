@@ -2,6 +2,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app.models.user import User
+from app.models.user_role import UserRole
 from app.schemas.user import UserCreate
 from app.core.security import hash_password
 
@@ -28,6 +29,8 @@ def create_user(db: Session, user_data: UserCreate) -> User:
 
     try:
         db.add(user)
+        db.flush()
+        db.add(UserRole(user_id=user.id, role="CUSTOMER"))
         db.commit()
         db.refresh(user)
 

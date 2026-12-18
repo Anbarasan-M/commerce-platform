@@ -27,6 +27,7 @@ from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
 from app.models.user import User
+from app.models.user_role import UserRole
 
 @compiles(PG_UUID, "sqlite")
 def _compile_pg_uuid_sqlite(type_, compiler, **kw):
@@ -119,6 +120,18 @@ def create_user(db_session: Session):
         return user
 
     return _create_user
+
+
+@pytest.fixture()
+def create_marketplace_admin(db_session: Session, create_user):
+    def _create_admin(*, email: str | None = None) -> User:
+        user = create_user(email=email)
+        db_session.add(UserRole(user_id=user.id, role="MARKETPLACE_ADMIN"))
+        db_session.commit()
+        db_session.refresh(user)
+        return user
+
+    return _create_admin
 
 
 @pytest.fixture()

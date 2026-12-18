@@ -5,7 +5,10 @@ import jwt
 from app.core.config import settings
 
 
-def create_access_token(user_id: str) -> str:
+def create_access_token(
+    user_id: str,
+    roles: list[str] | None = None,
+) -> str:
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(
         minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
@@ -17,6 +20,8 @@ def create_access_token(user_id: str) -> str:
         "iat": now,
         "exp": expires_at,
     }
+    if roles is not None:
+        payload["roles"] = roles
 
     token = jwt.encode(
         payload,

@@ -2,13 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, require_marketplace_admin
 from app.core.config import settings
 from app.core.metrics import render_prometheus_metrics
 from app.database.database import engine
 from app.database.dependencies import get_db
-from app.models.business import Business
-from app.models.business_membership import BusinessMembership
 from app.models.user import User
 from app.services.job_monitoring_service import (
     get_recent_job_failures,
@@ -24,27 +22,9 @@ router = APIRouter(
 
 
 def require_operational_access(
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current_user: User = Depends(require_marketplace_admin),
 ) -> User:
-    """Require an active owner or admin membership to view operational metrics."""
-    membership = db.execute(
-        select(BusinessMembership.id)
-        .join(Business, Business.id == BusinessMembership.business_id)
-        .where(
-            BusinessMembership.user_id == current_user.id,
-            BusinessMembership.status == "active",
-            BusinessMembership.role.in_(("owner", "admin")),
-            Business.status == "active",
-        )
-        .limit(1)
-    ).scalar_one_or_none()
-
-    if membership is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to access operational monitoring",
-        )
+    """Require MARKETPLACE_ADMIN role to view platform-wide operational metrics."""
     return current_user
 
 

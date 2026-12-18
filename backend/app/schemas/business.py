@@ -1,3 +1,5 @@
+from datetime import datetime
+from decimal import Decimal
 from pydantic import BaseModel, Field
 from uuid import UUID
 
@@ -21,6 +23,30 @@ class BusinessResponse(BaseModel):
     currency: str
     timezone: str
     status: str
+    approval_status: str
+    approved_at: datetime | None = None
+    rejection_reason: str | None = None
+    default_commission_rate: Decimal | None = None
+
+
+class SellerApproveRequest(BaseModel):
+    default_commission_rate: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0"),
+        le=Decimal("1"),
+    )
+
+
+class SellerRejectOrSuspendRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+class SellerListResponse(BaseModel):
+    items: list[BusinessResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
     
 class BusinessUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=150)

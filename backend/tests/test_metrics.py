@@ -33,10 +33,12 @@ def test_metrics_endpoint_requires_owner_or_admin_authorization(
     db_session,
     create_user,
     create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
     owner = create_user(email="metrics_owner@example.com")
     staff = create_user(email="metrics_staff@example.com")
+    admin = create_marketplace_admin(email="metrics_admin@example.com")
     biz, _ = create_business_with_membership(user=owner, role="owner")
     db_session.add(
         BusinessMembership(
@@ -47,8 +49,9 @@ def test_metrics_endpoint_requires_owner_or_admin_authorization(
 
     assert client.get("/metrics").status_code == 401
     assert client.get("/metrics", headers=auth_headers(staff)).status_code == 403
+    assert client.get("/metrics", headers=auth_headers(owner)).status_code == 403
 
-    resp = client.get("/metrics", headers=auth_headers(owner))
+    resp = client.get("/metrics", headers=auth_headers(admin))
     assert resp.status_code == 200
     assert "text/plain" in resp.headers.get("content-type", "")
     assert "# TYPE http_requests_total counter" in resp.text
@@ -58,11 +61,13 @@ def test_http_request_duration_and_error_metrics(
     client: TestClient,
     create_user,
     create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
     owner = create_user(email="http_metrics@example.com")
+    admin = create_marketplace_admin(email="http_metrics_admin@example.com")
     biz, _ = create_business_with_membership(user=owner, role="owner")
-    headers = auth_headers(owner)
+    headers = auth_headers(admin)
 
     # 200 request on /health/live
     assert client.get("/health/live").status_code == 200
@@ -105,12 +110,10 @@ def test_http_request_duration_and_error_metrics(
 def test_database_pool_and_timeout_metrics(
     client: TestClient,
     db_session,
-    create_user,
-    create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
-    owner = create_user(email="db_metrics@example.com")
-    create_business_with_membership(user=owner, role="owner")
+    owner = create_marketplace_admin(email="db_metrics@example.com")
 
     pool_snapshot = sample_db_pool_metrics(db_session.get_bind())
     assert set(pool_snapshot.keys()) == {
@@ -150,12 +153,10 @@ def test_webhook_reconciliation_and_business_metrics(
     client: TestClient,
     db_session,
     monkeypatch,
-    create_user,
-    create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
-    owner = create_user(email="worker_metrics@example.com")
-    create_business_with_membership(user=owner, role="owner")
+    owner = create_marketplace_admin(email="worker_metrics@example.com")
 
     db_session.add(
         PaymentWebhookEvent(

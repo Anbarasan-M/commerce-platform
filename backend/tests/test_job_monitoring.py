@@ -24,10 +24,12 @@ def test_monitoring_endpoints_require_owner_or_admin_authorization(
     db_session,
     create_user,
     create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
     owner = create_user(email="mon_owner@example.com")
     staff = create_user(email="mon_staff@example.com")
+    admin = create_marketplace_admin(email="mon_admin@example.com")
     biz, _ = create_business_with_membership(user=owner, role="owner")
     db_session.add(
         BusinessMembership(
@@ -46,19 +48,18 @@ def test_monitoring_endpoints_require_owner_or_admin_authorization(
     for path in endpoints:
         assert client.get(path).status_code == 401
         assert client.get(path, headers=auth_headers(staff)).status_code == 403
-        assert client.get(path, headers=auth_headers(owner)).status_code == 200
+        assert client.get(path, headers=auth_headers(owner)).status_code == 403
+        assert client.get(path, headers=auth_headers(admin)).status_code == 200
 
 
 def test_webhook_monitoring_tracks_retries_expired_leases_exhausted_and_duration(
     client: TestClient,
     db_session,
     monkeypatch,
-    create_user,
-    create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
-    owner = create_user(email="mon_wh@example.com")
-    create_business_with_membership(user=owner, role="owner")
+    owner = create_marketplace_admin(email="mon_wh@example.com")
     now = datetime.now(timezone.utc)
 
     # Seed events across all states
@@ -158,12 +159,10 @@ def test_reconciliation_monitoring_and_worker_crash_tracking(
     client: TestClient,
     db_session,
     monkeypatch,
-    create_user,
-    create_business_with_membership,
+    create_marketplace_admin,
     auth_headers,
 ):
-    owner = create_user(email="mon_recon@example.com")
-    create_business_with_membership(user=owner, role="owner")
+    owner = create_marketplace_admin(email="mon_recon@example.com")
     owner_headers = auth_headers(owner)
     now = datetime.now(timezone.utc)
 

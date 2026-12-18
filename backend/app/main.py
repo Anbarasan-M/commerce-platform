@@ -18,6 +18,7 @@ from app.core.metrics import (
     http_requests_total,
 )
 from app.api.auth import router as auth_router
+from app.api.admin_sellers import router as admin_sellers_router
 from app.api.businesses import router as businesses_router
 from app.api.stores import router as stores_router
 from app.api.categories import router as categories_router
@@ -135,6 +136,7 @@ async def request_logging_middleware(request: Request, call_next):
 
 app.include_router(shipments_router)
 app.include_router(auth_router)
+app.include_router(admin_sellers_router)
 app.include_router(businesses_router)
 app.include_router(stores_router)
 app.include_router(categories_router)

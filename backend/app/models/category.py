@@ -5,7 +5,8 @@ from sqlalchemy import (
     Text,
     ForeignKey,
     UniqueConstraint,
-    Index
+    Index,
+    text,
 )
 
 from sqlalchemy.dialects.postgresql import UUID
@@ -24,6 +25,13 @@ class Category(Base):
             name="uq_category_business_slug"
         ),
         Index("ix_categories_business_id", "business_id"),
+        Index(
+            "ix_categories_global_slug",
+            "slug",
+            unique=True,
+            postgresql_where=text("business_id IS NULL"),
+            sqlite_where=text("business_id IS NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -32,10 +40,10 @@ class Category(Base):
         default=uuid.uuid4
     )
 
-    business_id: Mapped[uuid.UUID] = mapped_column(
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("businesses.id", ondelete="CASCADE"),
-        nullable=False
+        nullable=True
     )
 
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
