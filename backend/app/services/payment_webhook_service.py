@@ -13,9 +13,14 @@ from app.models.payment import Payment
 from app.models.order import Order
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.refund import Refund
+from app.models.seller_order import SellerOrder
 
 from app.services.order_payment_service import (
     recalculate_order_payment_status,
+)
+from app.services.payment_service import (
+    finalize_captured_payment,
+    handle_failed_payment,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,32 +145,45 @@ def process_razorpay_webhook_event(
     if not gateway_payment_id or not gateway_order_id:
         raise ValueError("Invalid payment entity in webhook")
 
-    # First, locate the payment without acquiring a lock.
+    # First, locate the payment identifiers without loading a stale ORM entity.
     payment_hint = db.execute(
-        select(Payment)
-        .where(
+        select(Payment.id, Payment.order_id).where(
             Payment.provider == "razorpay",
             Payment.provider_order_id == gateway_order_id,
         )
-    ).scalar_one_or_none()
+    ).one_or_none()
 
     if not payment_hint:
         raise ValueError("Payment record not found")
 
-    # Lock the order first.
+    # Lock in canonical order: Order -> SellerOrder (id ASC) -> Payment.
     order = db.execute(
         select(Order)
         .where(Order.id == payment_hint.order_id)
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalar_one_or_none()
 
     if not order:
         raise ValueError("Associated order not found")
 
-    # Then lock the payment.
+    seller_orders = (
+        db.execute(
+            select(SellerOrder)
+            .where(SellerOrder.marketplace_order_id == order.id)
+            .order_by(SellerOrder.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+
+    # Then lock and populate fresh Payment state.
     payment = db.execute(
         select(Payment)
         .where(Payment.id == payment_hint.id)
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalar_one_or_none()
 
@@ -205,29 +223,35 @@ def process_razorpay_webhook_event(
         if gateway_status != "captured":
             raise ValueError("Payment is not captured at gateway")
 
-        # Preserve an existing capture belonging to this payment.
+        # Preserve an existing capture belonging to this payment (and ensure idempotent ledger).
         if payment.status in {
             "captured",
             "partially_refunded",
             "refunded",
         }:
+            finalize_captured_payment(
+                db,
+                order=order,
+                payment=payment,
+                seller_orders=seller_orders,
+                gateway_payment_id=gateway_payment_id,
+                gateway_payment=payment_entity,
+                gateway_response_payload=payment.gateway_response,
+            )
             return {
                 "status": "processed",
                 "message": "Payment already captured",
                 "event_id": event_id,
             }
 
-        payment.status = "captured"
-        payment.provider_payment_id = gateway_payment_id
-        payment.payment_method = payment_entity.get("method")
-        payment.failure_reason = None
-        payments_captured_total.inc()
-
-        # Recalculate after updating the payment.
-        db.flush()
-        recalculate_order_payment_status(
+        finalize_captured_payment(
             db,
-            order,
+            order=order,
+            payment=payment,
+            seller_orders=seller_orders,
+            gateway_payment_id=gateway_payment_id,
+            gateway_payment=payment_entity,
+            gateway_response_payload=payment.gateway_response,
         )
 
     elif event_type == "payment.failed":
@@ -243,18 +267,16 @@ def process_razorpay_webhook_event(
                     "event_id": event_id,
                 }
 
-            payment.status = "failed"
-            payment.provider_payment_id = gateway_payment_id
-            payment.failure_reason = (
-                payment_entity.get("error_description")
-                or payment_entity.get("error_reason")
-                or "Payment failed"
-            )
-
-            db.flush()
-            recalculate_order_payment_status(
+            handle_failed_payment(
                 db,
-                order,
+                order=order,
+                payment=payment,
+                failure_reason=(
+                    payment_entity.get("error_description")
+                    or payment_entity.get("error_reason")
+                    or "Payment failed"
+                ),
+                gateway_payment_id=gateway_payment_id,
             )
 
     return {

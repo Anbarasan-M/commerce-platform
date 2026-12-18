@@ -18,7 +18,9 @@ from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.health_service import record_worker_heartbeat
 from app.services.job_monitoring_service import finish_job_run, start_job_run
+from app.services.payment_service import PaymentCaptureConflictError
 from app.services.payment_webhook_service import process_razorpay_webhook_event
+from app.services.reconciliation_log_service import create_reconciliation_log
 
 logger = logging.getLogger(__name__)
 
@@ -370,9 +372,23 @@ def process_pending_webhook_events(
                 and failed_event.status == "processing"
                 and failed_event.lease_token == lease_token
             ):
+                is_capture_conflict = isinstance(exc, PaymentCaptureConflictError)
+                if is_capture_conflict:
+                    create_reconciliation_log(
+                        db=db,
+                        entity_type="payment",
+                        entity_id=exc.payment_id,
+                        provider=exc.provider,
+                        previous_status=exc.previous_status,
+                        gateway_status=exc.gateway_status,
+                        resulting_status=exc.previous_status,
+                        result="mismatch",
+                        error=str(exc),
+                    )
+
                 fail_now = datetime.now(timezone.utc)
                 next_attempts = failed_event.attempt_count + 1
-                if next_attempts < max_attempts:
+                if not is_capture_conflict and next_attempts < max_attempts:
                     backoff = calculate_retry_delay_seconds(
                         next_attempts,
                         base_backoff_seconds=base_backoff_seconds,
@@ -388,6 +404,8 @@ def process_pending_webhook_events(
                         backoff,
                     )
                 else:
+                    if is_capture_conflict:
+                        next_attempts = max(next_attempts, max_attempts)
                     next_retry = None
                     logger.error(
                         "Webhook event %s (%s) reached terminal failure after %d/%d attempts",

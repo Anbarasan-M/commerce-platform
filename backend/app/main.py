@@ -32,6 +32,7 @@ from app.api.inventory import router as inventory_router
 from app.api.customers import router as customers_router
 from app.api.carts import router as carts_router
 from app.api.marketplace_orders import router as marketplace_orders_router
+from app.api.marketplace_payments import router as marketplace_payments_router
 from app.api.seller_orders import router as seller_orders_router
 from app.api import orders
 from app.api.payments import router as payments_router
@@ -156,6 +157,7 @@ app.include_router(inventory_router)
 app.include_router(customers_router)
 app.include_router(carts_router)
 app.include_router(marketplace_orders_router)
+app.include_router(marketplace_payments_router)
 app.include_router(seller_orders_router)
 app.include_router(orders.router)
 app.include_router(payments_router)

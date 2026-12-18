@@ -153,6 +153,73 @@ def release_reservations_for_marketplace_order(
     )
 
 
+def ensure_reservations_for_marketplace_order(
+    db: Session,
+    marketplace_order_id: UUID,
+    *,
+    expires_at: datetime | None = None,
+) -> int:
+    """
+    Re-reserve released reservations when retrying payment on a pending unpaid order.
+
+    Canonical lock order: caller holds Order -> SellerOrders.
+    This helper locks Inventory (variant_id ASC) -> InventoryReservation (id ASC).
+    """
+    candidate_rows = db.execute(
+        select(
+            InventoryReservation.id,
+            InventoryReservation.inventory_id,
+            InventoryReservation.variant_id,
+        )
+        .where(
+            InventoryReservation.marketplace_order_id == marketplace_order_id,
+            InventoryReservation.status == "released",
+        )
+        .order_by(InventoryReservation.variant_id.asc(), InventoryReservation.id.asc())
+    ).all()
+
+    if not candidate_rows:
+        return 0
+
+    inventory_ids = sorted({row.inventory_id for row in candidate_rows})
+    inventories = db.execute(
+        select(Inventory)
+        .where(Inventory.id.in_(inventory_ids))
+        .order_by(Inventory.variant_id.asc())
+        .with_for_update()
+    ).scalars().all()
+    inv_by_id = {inv.id: inv for inv in inventories}
+
+    reservation_ids = sorted(row.id for row in candidate_rows)
+    reservations = db.execute(
+        select(InventoryReservation)
+        .where(InventoryReservation.id.in_(reservation_ids))
+        .order_by(InventoryReservation.id.asc())
+        .with_for_update()
+    ).scalars().all()
+
+    new_expiry = expires_at or default_reservation_expiry()
+    reactivated = 0
+
+    for res in reservations:
+        if res.status != "released":
+            continue
+        inv = inv_by_id.get(res.inventory_id)
+        if inv is None:
+            raise ValueError("Inventory record missing for reservation retry")
+        remaining = res.quantity - res.consumed_quantity
+        available = inv.quantity_on_hand - inv.reserved_quantity
+        if remaining > available:
+            raise ValueError("Insufficient stock to retry payment")
+        inv.reserved_quantity += remaining
+        res.status = "reserved"
+        res.released_at = None
+        res.expires_at = new_expiry
+        reactivated += 1
+
+    return reactivated
+
+
 def consume_inventory_for_order_item(
     db: Session,
     *,
