@@ -46,6 +46,10 @@ class SellerOrder(Base):
             "gateway_fee_amount >= 0",
             name="ck_seller_order_gateway_fee_non_negative",
         ),
+        CheckConstraint(
+            "refund_status IN ('none', 'partially_refunded', 'refunded')",
+            name="ck_seller_order_refund_status_valid",
+        ),
         UniqueConstraint(
             "marketplace_order_id",
             "business_id",
@@ -122,6 +126,13 @@ class SellerOrder(Base):
         String(30),
         nullable=False,
         default="pending",
+    )
+
+    refund_status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="none",
+        server_default="none",
     )
 
     created_at: Mapped[datetime] = mapped_column(

@@ -32,6 +32,10 @@ class Return(Base):
             "order_id",
         ),
         Index(
+            "ix_returns_seller_order_id",
+            "seller_order_id",
+        ),
+        Index(
             "ix_returns_business_status",
             "business_id",
             "status",
@@ -59,6 +63,12 @@ class Return(Base):
     seller_order_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("seller_orders.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    requested_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
 

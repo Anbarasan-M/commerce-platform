@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (
+    Boolean,
     String,
     DateTime,
     ForeignKey,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     CheckConstraint,
     UniqueConstraint,
     Index,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -111,6 +113,30 @@ class Refund(Base):
         nullable=True,
     )
 
+    refund_type: Mapped[str] = mapped_column(
+        String(30),
+        default="standard",
+        server_default="standard",
+        nullable=False,
+    )
+
+    commissionable_refund_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 2),
+        nullable=True,
+    )
+
+    provider_payment_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    is_orphaned_capture_refund: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -128,6 +154,21 @@ class Refund(Base):
         CheckConstraint(
             "amount > 0",
             name="ck_refunds_amount_positive",
+        ),
+        CheckConstraint(
+            "refund_type IN ('standard', 'return', 'cancellation', 'orphaned_capture')",
+            name="ck_refunds_refund_type_valid",
+        ),
+        CheckConstraint(
+            "commissionable_refund_amount IS NULL OR "
+            "(commissionable_refund_amount >= 0 AND commissionable_refund_amount <= amount)",
+            name="ck_refunds_commissionable_amount_bounds",
+        ),
+        CheckConstraint(
+            "(NOT is_orphaned_capture_refund AND refund_type != 'orphaned_capture') "
+            "OR (is_orphaned_capture_refund AND refund_type = 'orphaned_capture' "
+            "AND seller_order_id IS NULL AND return_id IS NULL)",
+            name="ck_refunds_orphaned_capture_invariant",
         ),
         UniqueConstraint(
             "provider",
@@ -159,5 +200,14 @@ class Refund(Base):
             "provider",
             "status",
             "updated_at",
+        ),
+        Index(
+            "ix_refunds_provider_payment_id",
+            "provider_payment_id",
+        ),
+        Index(
+            "ix_refunds_orphaned_capture",
+            "payment_id",
+            "is_orphaned_capture_refund",
         ),
     )
