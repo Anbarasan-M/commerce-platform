@@ -34,6 +34,18 @@ class SellerOrder(Base):
         CheckConstraint(
             "total_amount >= 0", name="ck_seller_order_total_non_negative"
         ),
+        CheckConstraint(
+            "commission_rate >= 0 AND commission_rate <= 1",
+            name="ck_seller_order_commission_rate_range",
+        ),
+        CheckConstraint(
+            "commission_amount >= 0",
+            name="ck_seller_order_commission_non_negative",
+        ),
+        CheckConstraint(
+            "gateway_fee_amount >= 0",
+            name="ck_seller_order_gateway_fee_non_negative",
+        ),
         UniqueConstraint(
             "marketplace_order_id",
             "business_id",
@@ -92,6 +104,19 @@ class SellerOrder(Base):
         Numeric(12, 2), nullable=False, default=Decimal("0.00")
     )
     total_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+
+    commission_rate: Mapped[Decimal] = mapped_column(
+        Numeric(5, 4), nullable=False, default=Decimal("0.0000")
+    )
+    commission_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00")
+    )
+    gateway_fee_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00")
+    )
+    net_seller_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00")
+    )
 
     status: Mapped[str] = mapped_column(
         String(30),

@@ -35,16 +35,16 @@ class Payment(Base):
         nullable=False,
     )
 
-    business_id: Mapped[uuid.UUID] = mapped_column(
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("businesses.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
 
-    store_id: Mapped[uuid.UUID] = mapped_column(
+    store_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("stores.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
 
     payment_number: Mapped[str] = mapped_column(
