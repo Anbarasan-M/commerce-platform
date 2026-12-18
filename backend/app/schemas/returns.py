@@ -1,6 +1,7 @@
+from datetime import datetime
 import uuid
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.schemas.pagination import PaginatedResponse
 
@@ -15,11 +16,32 @@ class ReturnCreate(BaseModel):
     items: list[ReturnItemCreate] = Field(min_length=1)
 
 
+class GuestReturnCreate(ReturnCreate):
+    customer_email: EmailStr
+
+
+class GuestReturnListLookupRequest(BaseModel):
+    order_number: str = Field(min_length=3, max_length=50)
+    customer_email: EmailStr
+    seller_order_id: uuid.UUID | None = None
+    status: str | None = Field(default=None, max_length=30)
+
+
 class ReturnApproval(BaseModel):
     decision_notes: str | None = Field(
         default=None,
         max_length=1000,
     )
+
+
+class ReturnTrackingEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    status: str
+    description: str | None
+    location: str | None
+    event_time: datetime
 
 
 class ReturnItemResponse(BaseModel):
@@ -39,13 +61,18 @@ class ReturnResponse(BaseModel):
     id: uuid.UUID
     business_id: uuid.UUID
     order_id: uuid.UUID
+    seller_order_id: uuid.UUID | None = None
+    requested_by_user_id: uuid.UUID | None = None
     return_number: str
     status: str
     reason: str
     decision_notes: str | None
     requested_at: object
     approved_at: object | None
+    received_at: object | None = None
+    completed_at: object | None = None
     items: list[ReturnItemResponse]
+    tracking_events: list[ReturnTrackingEventResponse] = []
 
 
 class ReturnItemInspection(BaseModel):

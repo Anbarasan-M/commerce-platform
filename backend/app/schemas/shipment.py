@@ -54,6 +54,7 @@ class ShipmentResponse(BaseModel):
     id: uuid.UUID
     business_id: uuid.UUID
     order_id: uuid.UUID
+    seller_order_id: uuid.UUID | None = None
 
     shipment_number: str
     tracking_number: str | None
