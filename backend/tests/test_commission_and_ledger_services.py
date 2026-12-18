@@ -4,7 +4,8 @@ from decimal import Decimal
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
@@ -445,17 +446,66 @@ def test_postgres_concurrent_duplicate_ledger_posting(
         )
         assert len(count) == 1
     finally:
-        if biz_id is not None:
-            setup_db.query(SellerLedgerEntry).filter(
-                SellerLedgerEntry.business_id == biz_id
-            ).delete(synchronize_session=False)
-            setup_db.query(Business).filter(Business.id == biz_id).delete(
-                synchronize_session=False
-            )
-        if user_id is not None:
-            setup_db.query(User).filter(User.id == user_id).delete(
-                synchronize_session=False
-            )
-        setup_db.commit()
         setup_db.close()
+        pg_engine.dispose()
+
+
+def test_postgres_direct_sql_update_and_delete_on_ledger_rejected():
+    pg_engine = create_engine(settings.DATABASE_URL)
+    SessionLocal = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
+    db = SessionLocal()
+
+    try:
+        biz = Business(
+            name="PG Trigger Biz",
+            slug=f"pg-trig-{uuid.uuid4().hex[:8]}",
+            business_type="retail",
+            currency="INR",
+            status="active",
+            approval_status="approved",
+        )
+        db.add(biz)
+        db.flush()
+
+        # Normal INSERT works with trigger active
+        entry, created = post_ledger_entry(
+            db,
+            business_id=biz.id,
+            entry_type="gross_earning",
+            amount=Decimal("125.00"),
+            currency="INR",
+            source_type="seller_order",
+            source_id=uuid.uuid4(),
+            description="PostgreSQL trigger test",
+        )
+        assert created is True
+        db.flush()
+
+        # Direct SQL UPDATE must be rejected by PostgreSQL trigger
+        with pytest.raises(DBAPIError, match="immutable"):
+            with db.begin_nested():
+                db.execute(
+                    text(
+                        "UPDATE seller_ledger_entries SET amount = 999.00 WHERE id = :id"
+                    ),
+                    {"id": entry.id},
+                )
+
+        # Direct SQL DELETE must be rejected by PostgreSQL trigger
+        with pytest.raises(DBAPIError, match="immutable"):
+            with db.begin_nested():
+                db.execute(
+                    text("DELETE FROM seller_ledger_entries WHERE id = :id"),
+                    {"id": entry.id},
+                )
+
+        # Row remains intact and unmodified
+        persisted = db.execute(
+            text("SELECT amount FROM seller_ledger_entries WHERE id = :id"),
+            {"id": entry.id},
+        ).scalar_one()
+        assert Decimal(str(persisted)) == Decimal("125.00")
+    finally:
+        db.rollback()
+        db.close()
         pg_engine.dispose()
