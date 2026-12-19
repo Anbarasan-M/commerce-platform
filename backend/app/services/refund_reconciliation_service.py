@@ -7,6 +7,7 @@ from app.models.order import Order
 from app.models.payment import Payment
 from app.models.refund import Refund
 from app.services.payment_gateway import (
+    _extract_gateway_refund_receipt,
     fetch_razorpay_payment_refunds,
     fetch_razorpay_refund,
     match_razorpay_refund_by_receipt,
@@ -381,7 +382,7 @@ def reconcile_refund(
 
     is_orphaned_hint = bool(refund_hint.is_orphaned_capture_refund)
     effective_hint_payment_id = (
-        (refund_hint.refund_provider_payment_id or refund_hint.provider_payment_id)
+        refund_hint.refund_provider_payment_id
         if is_orphaned_hint
         else refund_hint.provider_payment_id
     )
@@ -464,6 +465,13 @@ def reconcile_refund(
 
     if gateway_response.get("currency") != refund.currency:
         raise ValueError("Refund currency mismatch")
+
+    gw_receipt = _extract_gateway_refund_receipt(gateway_response)
+    if (
+        gw_receipt is not None
+        and gw_receipt.upper() != refund.refund_number.strip().upper()
+    ):
+        raise ValueError("Gateway refund receipt mismatch")
 
     previous_status = refund.status
 

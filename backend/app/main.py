@@ -20,6 +20,9 @@ from app.core.metrics import (
 from app.api.auth import router as auth_router
 from app.api.admin_sellers import router as admin_sellers_router
 from app.api.admin_categories import router as admin_categories_router
+from app.api.admin_payment_capture_conflicts import (
+    router as admin_payment_capture_conflicts_router,
+)
 from app.api.admin_refunds import router as admin_refunds_router
 from app.api.admin_returns import router as admin_returns_router
 from app.api.marketplace_catalog import router as marketplace_catalog_router
@@ -150,6 +153,7 @@ app.include_router(auth_router)
 app.include_router(admin_sellers_router)
 app.include_router(admin_categories_router)
 app.include_router(admin_refunds_router)
+app.include_router(admin_payment_capture_conflicts_router)
 app.include_router(admin_returns_router)
 app.include_router(marketplace_catalog_router)
 app.include_router(marketplace_customers_router)

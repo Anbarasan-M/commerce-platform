@@ -21,6 +21,7 @@ from app.services.order_payment_service import (
     recalculate_payment_refund_status,
     recalculate_seller_order_refund_status,
 )
+from app.services.payment_gateway import _extract_gateway_refund_receipt
 from app.services.payment_service import (
     finalize_captured_payment,
     handle_failed_payment,
@@ -429,6 +430,13 @@ def process_refund_webhook(
 
     if gateway_currency != refund.currency:
         raise ValueError("Refund currency mismatch")
+
+    gw_receipt = _extract_gateway_refund_receipt(refund_entity)
+    if (
+        gw_receipt is not None
+        and gw_receipt.upper() != refund.refund_number.strip().upper()
+    ):
+        raise ValueError("Gateway refund receipt mismatch")
 
     if (
         refund.provider_refund_id

@@ -1,4 +1,5 @@
 from uuid import UUID
+import logging
 
 from fastapi import (
     Depends,
@@ -26,31 +27,28 @@ from app.models.store import Store
 from app.services.cart_service import get_active_cart
 
 
+logger = logging.getLogger(__name__)
 bearer_scheme = HTTPBearer()
 optional_bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
-    db: Session = Depends(get_db)
+def _resolve_user_from_bearer_token(
+    credentials: HTTPAuthorizationCredentials,
+    db: Session,
 ) -> User:
-
     token = credentials.credentials
-
     payload = decode_access_token(token)
 
     if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
     user_id_raw = payload.get("sub")
-
     try:
         user_id = UUID(user_id_raw) if user_id_raw else None
-
     except ValueError:
         user_id = None
 
@@ -58,22 +56,30 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user = (
-        db.query(User)
-        .filter(User.id == user_id)
-        .first()
-    )
-
-    if user is None or not user.is_active:
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive",
-            headers={"WWW-Authenticate": "Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
+    return user
 
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    user = _resolve_user_from_bearer_token(credentials, db)
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 
@@ -104,6 +110,36 @@ def require_platform_role(allowed_roles: list[str] | tuple[str, ...]):
 
 
 require_marketplace_admin = require_platform_role(["MARKETPLACE_ADMIN"])
+
+
+def require_active_marketplace_admin(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    """
+    Require a valid JWT identifying an active MARKETPLACE_ADMIN user.
+    Returns HTTP 401 for missing/invalid tokens and HTTP 403 for inactive users or non-admin roles.
+    """
+    user = _resolve_user_from_bearer_token(credentials, db)
+    if not user.is_active:
+        logger.warning(
+            "Blocked inactive user access to marketplace admin endpoint",
+            extra={"user_id": str(user.id), "reason": "inactive_user"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Inactive user account cannot perform marketplace admin actions",
+        )
+    if "MARKETPLACE_ADMIN" not in user.role_names:
+        logger.warning(
+            "Blocked non-admin user access to marketplace admin endpoint",
+            extra={"user_id": str(user.id), "reason": "missing_marketplace_admin_role"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to perform this action",
+        )
+    return user
 
 
 def get_current_business_membership(

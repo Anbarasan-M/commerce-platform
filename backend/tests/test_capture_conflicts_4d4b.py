@@ -1234,14 +1234,14 @@ def test_pg_refund_lock_hierarchy_includes_conflict_before_refund_and_id_resolut
     finally:
         setup_db.close()
 
-    # Background auto-reconciliation candidate selector MUST still exclude orphaned capture refunds in 4D-4b
+    # Stale refund candidate selector includes processing orphaned capture refunds
     s_chk = PgSession()
     try:
         orph = s_chk.get(Refund, ref_id)
         orph.updated_at = datetime.now(timezone.utc) - timedelta(hours=2)
         s_chk.commit()
         stale_refs = get_stale_refund_candidates(s_chk, stale_minutes=30, batch_size=50)
-        assert ref_id not in {r[0] for r in stale_refs}
+        assert ref_id in {r[0] for r in stale_refs}
     finally:
         s_chk.close()
 
@@ -1414,14 +1414,16 @@ def test_pg_refund_lock_hierarchy_includes_conflict_before_refund_and_id_resolut
         assert sync_ranks == sorted(sync_ranks)
         assert sync_ranks.index(5) < sync_ranks.index(6)
 
-        # Verify conflict remains 'open' in 4D-4b, payment stays 'failed', ledger stays empty
+        # Verify conflict transitioned atomically to 'refunded' while payment stayed 'failed' and ledger stayed empty
         s_ver = PgSession()
         try:
             p_final = s_ver.get(Payment, pid)
             c_final = s_ver.get(PaymentCaptureConflict, c_lo_id)
             assert p_final.status == "failed"
             assert p_final.provider_payment_id == p_fail_1
-            assert c_final.status == "open"  # NOT transitioned to 'refunded' yet in 4D-4b
+            assert c_final.status == "refunded"
+            assert c_final.recovery_refund_id == ref_id
+            assert c_final.resolved_at is not None
             assert (
                 s_ver.execute(
                     select(SellerLedgerEntry).where(
@@ -1511,7 +1513,8 @@ def test_resolve_refund_gateway_payment_id_rules_and_ordinary_guard(
     )
 
     assert resolve_refund_gateway_payment_id(payment=pay_old, refund=orph_own) == "pay_cap_sibling_2"
-    assert resolve_refund_gateway_payment_id(payment=pay_old, refund=orph_fallback) == "pay_old_1"
+    with pytest.raises(ValueError, match="Gateway payment ID is missing"):
+        resolve_refund_gateway_payment_id(payment=pay_old, refund=orph_fallback)
     with pytest.raises(ValueError, match="Gateway payment ID is missing"):
         resolve_refund_gateway_payment_id(payment=pay_none, refund=orph_both_missing)
 

@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
+from typing import Callable
 import uuid
 
 from sqlalchemy import func, select
@@ -1425,6 +1426,7 @@ def recover_payment_capture_conflict(
     expected_payment_id: uuid.UUID | None = None,
     expected_order_id: uuid.UUID | None = None,
     now: datetime | None = None,
+    on_before_commit: Callable[[Session, dict], None] | None = None,
 ) -> dict:
     """
     Safely execute Option A recovery for an orphaned capture conflict by verifying the
@@ -1692,20 +1694,32 @@ def recover_payment_capture_conflict(
                 "Captured gateway payment ID is already associated with another payment"
             )
 
-        # Reject if unsafe Refund or capture ledger entries already exist
-        unsafe_refund = db.execute(
-            select(Refund.id)
-            .where(
-                Refund.order_id == order.id,
-                Refund.status.in_(("pending", "processing", "processed")),
+        # Lock Order Refund rows strictly after PaymentCaptureConflict (id ASC)
+        # and before Inventory (variant_id ASC), then reject unsafe refunds.
+        order_refunds = (
+            db.execute(
+                select(Refund)
+                .where(Refund.order_id == order.id)
+                .order_by(Refund.id.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
             )
-            .where(
-                (Refund.is_orphaned_capture_refund.is_(False))
-                | (Refund.id == conflict.recovery_refund_id)
-                | (Refund.provider_payment_id == gateway_payment_id)
-            )
-            .limit(1)
-        ).scalar_one_or_none()
+            .scalars()
+            .all()
+        )
+        unsafe_refund = next(
+            (
+                ref
+                for ref in order_refunds
+                if ref.status in {"pending", "processing", "processed"}
+                and (
+                    not ref.is_orphaned_capture_refund
+                    or ref.id == conflict.recovery_refund_id
+                    or (ref.provider_payment_id or "").strip() == gateway_payment_id
+                )
+            ),
+            None,
+        )
         if unsafe_refund is not None:
             raise InvalidRecoveryOrderStateError(
                 "An existing refund makes recovering this capture conflict unsafe"
@@ -1792,6 +1806,8 @@ def recover_payment_capture_conflict(
             ledger_entries_posted=int(ledger_posted),
             already_recovered=False,
         )
+        if on_before_commit is not None:
+            on_before_commit(db, result)
         db.commit()
         return result
     except Exception:

@@ -1,7 +1,8 @@
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import json
 import logging
-from typing import Callable
+from typing import Any, Callable
 import uuid
 
 import razorpay.errors
@@ -24,11 +25,23 @@ from app.schemas.refund import RefundCreate
 
 from app.services.ledger_service import post_seller_order_refund_entries
 from app.services.payment_gateway import (
+    _extract_gateway_refund_receipt,
     create_razorpay_refund,
+    fetch_razorpay_payment,
     fetch_razorpay_payment_refunds,
     fetch_razorpay_refund,
     match_razorpay_refund_by_receipt,
 )
+from app.services.payment_service import (
+    CaptureConflictAlreadyResolvedError,
+    CaptureConflictNotFoundError,
+    CompetingPaymentError,
+    DuplicateGatewayPaymentOwnershipError,
+    GatewayPaymentMismatchError,
+    GatewayPaymentNotCapturedError,
+    RecoveryEligibilityError,
+)
+from app.services.reconciliation_log_service import create_reconciliation_log
 from app.services.order_payment_service import (
     recalculate_marketplace_order_refund_status,
     recalculate_order_payment_status,
@@ -97,12 +110,12 @@ def resolve_refund_gateway_payment_id(
     """
     Resolve the gateway payment ID for refund validation, submission, and reconciliation.
 
-    Orphaned capture refunds use refund.provider_payment_id or fall back to
-    payment.provider_payment_id (rejecting if both are missing), whereas ordinary
-    refunds keep strict Payment.provider_payment_id validation.
+    Orphaned capture refunds strictly require exact attribution on refund.provider_payment_id
+    (never falling back to the failed Payment's provider_payment_id), whereas ordinary
+    refunds enforce strict matching against Payment.provider_payment_id.
     """
     if refund.is_orphaned_capture_refund:
-        resolved = (refund.provider_payment_id or payment.provider_payment_id or "").strip()
+        resolved = (refund.provider_payment_id or "").strip()
         if not resolved:
             raise ValueError("Gateway payment ID is missing")
         return resolved
@@ -307,6 +320,13 @@ def _validate_refund_gateway_payload(
     ):
         raise ValueError("Refund currency mismatch")
 
+    gw_receipt = _extract_gateway_refund_receipt(gateway_payload)
+    if (
+        gw_receipt is not None
+        and gw_receipt.upper() != refund.refund_number.strip().upper()
+    ):
+        raise ValueError("Gateway refund receipt mismatch")
+
     if (
         expected_status is not None
         and "status" in gateway_payload
@@ -350,14 +370,16 @@ def _validate_locked_conflict_associations(
     payment: Payment,
     refund: Refund,
     capture_conflicts: list[PaymentCaptureConflict] | None,
-) -> None:
-    if not capture_conflicts:
-        return
+) -> PaymentCaptureConflict | None:
+    if capture_conflicts is None:
+        return None
+
     expected_pid = (
         resolve_refund_gateway_payment_id(payment=payment, refund=refund)
         if refund.is_orphaned_capture_refund
         else None
     )
+    matched: list[PaymentCaptureConflict] = []
     for conflict in capture_conflicts:
         if conflict.payment_id != payment.id or conflict.order_id != order.id:
             raise ValueError("Payment capture conflict does not match refund payment")
@@ -369,6 +391,22 @@ def _validate_locked_conflict_associations(
             raise ValueError(
                 "Payment capture conflict gateway payment ID does not match orphaned refund"
             )
+        if refund.is_orphaned_capture_refund:
+            if conflict.recovery_refund_id == refund.id or conflict.gateway_payment_id == expected_pid:
+                matched.append(conflict)
+
+    if not refund.is_orphaned_capture_refund:
+        return None
+
+    if len(matched) > 1:
+        raise ValueError("Multiple capture conflicts matched orphaned capture refund")
+    if not matched:
+        raise ValueError("Associated capture conflict not found for orphaned capture refund")
+
+    target = matched[0]
+    if target.recovery_refund_id is not None and target.recovery_refund_id != refund.id:
+        raise ValueError("Capture conflict is already linked to another refund")
+    return target
 
 
 def finalize_processed_refund(
@@ -398,12 +436,24 @@ def finalize_processed_refund(
     if payment.order_id != order.id or refund.order_id != order.id or refund.payment_id != payment.id:
         raise ValueError("Refund, payment, and order associations do not match")
 
-    _validate_locked_conflict_associations(
+    matched_conflict = _validate_locked_conflict_associations(
         order=order,
         payment=payment,
         refund=refund,
         capture_conflicts=capture_conflicts,
     )
+
+    if refund.is_orphaned_capture_refund and matched_conflict is not None:
+        if matched_conflict.status == "recovered":
+            raise ValueError(
+                "Cannot finalize orphaned capture refund for an already recovered conflict"
+            )
+        if matched_conflict.status == "refunded" and matched_conflict.recovery_refund_id != refund.id:
+            raise ValueError("Capture conflict has already been refunded by another refund")
+        if matched_conflict.status not in {"open", "refunded"}:
+            raise ValueError(
+                f"Capture conflict cannot be refunded in status '{matched_conflict.status}'"
+            )
 
     seller_order: SellerOrder | None = None
     if refund.seller_order_id is not None:
@@ -437,6 +487,26 @@ def finalize_processed_refund(
     refund.status = "processed"
     if newly_processed:
         refunds_processed_total.inc()
+
+    if (
+        refund.is_orphaned_capture_refund
+        and matched_conflict is not None
+        and matched_conflict.status == "open"
+    ):
+        matched_conflict.status = "refunded"
+        matched_conflict.recovery_refund_id = refund.id
+        matched_conflict.resolved_at = matched_conflict.resolved_at or datetime.now(timezone.utc)
+        create_reconciliation_log(
+            db=db,
+            entity_type="payment_capture_conflict",
+            entity_id=matched_conflict.id,
+            provider=payment.provider,
+            previous_status="open",
+            gateway_status="refunded",
+            resulting_status="refunded",
+            result="reconciled",
+            error=None,
+        )
 
     if (
         order.business_id is None
@@ -475,17 +545,25 @@ def handle_failed_refund(
     Canonical idempotent handler for a definitively failed gateway refund.
 
     Releases reserved refundable balance without posting any seller ledger entries
-    while preserving terminal 'processed' refunds from ever being downgraded.
+    while preserving terminal 'processed' refunds and keeping any open capture
+    conflict 'open' for retry or recovery.
     """
     if payment.order_id != order.id or refund.order_id != order.id or refund.payment_id != payment.id:
         raise ValueError("Refund, payment, and order associations do not match")
 
-    _validate_locked_conflict_associations(
+    matched_conflict = _validate_locked_conflict_associations(
         order=order,
         payment=payment,
         refund=refund,
         capture_conflicts=capture_conflicts,
     )
+    if (
+        refund.is_orphaned_capture_refund
+        and matched_conflict is not None
+        and matched_conflict.status == "refunded"
+        and matched_conflict.recovery_refund_id == refund.id
+    ):
+        raise ValueError("Cannot mark refund failed after capture conflict was resolved as refunded")
 
     normalized_response = _validate_refund_gateway_payload(
         payment=payment,
@@ -508,6 +586,14 @@ def handle_failed_refund(
         refund.gateway_response = normalized_response
 
     refund.status = "failed"
+    if (
+        refund.is_orphaned_capture_refund
+        and matched_conflict is not None
+        and matched_conflict.status == "open"
+    ):
+        if matched_conflict.recovery_refund_id == refund.id:
+            matched_conflict.recovery_refund_id = None
+        matched_conflict.resolved_at = None
 
     _recalculate_after_refund_change(
         db,
@@ -648,6 +734,50 @@ def initiate_refund(
         raise
 
 
+def _resolve_conflict_for_refund(
+    refund: Refund,
+    capture_conflicts: list[PaymentCaptureConflict] | None,
+) -> PaymentCaptureConflict | None:
+    if not capture_conflicts:
+        return None
+    ref_gp = (refund.provider_payment_id or "").strip()
+    for conflict in capture_conflicts:
+        if (conflict.gateway_payment_id or "").strip() == ref_gp:
+            return conflict
+    return capture_conflicts[0]
+
+
+def _invoke_refund_outbox_hook(
+    db: Session,
+    *,
+    on_before_commit: Callable[[Session, dict[str, Any]], None] | None,
+    event_kind: str,
+    refund: Refund,
+    capture_conflicts: list[PaymentCaptureConflict] | None = None,
+    error_classification: str | None = None,
+) -> None:
+    if on_before_commit is None:
+        return
+    conflict = _resolve_conflict_for_refund(refund, capture_conflicts)
+    on_before_commit(
+        db,
+        {
+            "event_kind": event_kind,
+            "refund": refund,
+            "refund_id": refund.id,
+            "refund_status": refund.status,
+            "provider": refund.provider,
+            "provider_refund_id": refund.provider_refund_id,
+            "conflict_id": conflict.id if conflict is not None else None,
+            "conflict_status": conflict.status if conflict is not None else None,
+            "resolution_notes": (
+                conflict.resolution_notes if conflict is not None else None
+            ),
+            "error_classification": error_classification,
+        },
+    )
+
+
 def _dispatch_razorpay_refund_and_converge(
     db: Session,
     *,
@@ -664,6 +794,7 @@ def _dispatch_razorpay_refund_and_converge(
     require_marketplace: bool,
     preserve_processing_on_timeout: bool,
     lock_capture_conflicts: bool = False,
+    on_before_commit: Callable[[Session, dict[str, Any]], None] | None = None,
 ) -> Refund:
     """
     Execute Razorpay refund creation strictly OUTSIDE database locks/transactions,
@@ -710,6 +841,14 @@ def _dispatch_razorpay_refund_and_converge(
                     gateway_payload=None,
                     capture_conflicts=locked_conflicts,
                 )
+                _invoke_refund_outbox_hook(
+                    db,
+                    on_before_commit=on_before_commit,
+                    event_kind="dispatch_bad_request",
+                    refund=refund,
+                    capture_conflicts=locked_conflicts,
+                    error_classification=type(exc).__name__,
+                )
                 db.commit()
                 db.refresh(refund)
                 return refund
@@ -721,6 +860,13 @@ def _dispatch_razorpay_refund_and_converge(
                     payment=payment,
                     refund=refund,
                     gateway_payload=None,
+                    capture_conflicts=locked_conflicts,
+                )
+                _invoke_refund_outbox_hook(
+                    db,
+                    on_before_commit=on_before_commit,
+                    event_kind="dispatch_converged",
+                    refund=refund,
                     capture_conflicts=locked_conflicts,
                 )
                 db.commit()
@@ -751,6 +897,34 @@ def _dispatch_razorpay_refund_and_converge(
             exc,
         )
         db.rollback()
+        if on_before_commit is not None:
+            try:
+                _, _, _, _, locked_conflicts, refreshed = (
+                    _lock_refund_hierarchy_with_conflicts(
+                        db,
+                        order_id=order_id,
+                        return_id=return_id,
+                        payment_id=payment_id,
+                        refund_id=refund_id,
+                        business_id=business_id,
+                        lock_capture_conflicts=lock_capture_conflicts,
+                    )
+                )
+                if refreshed is not None:
+                    _invoke_refund_outbox_hook(
+                        db,
+                        on_before_commit=on_before_commit,
+                        event_kind="dispatch_timeout",
+                        refund=refreshed,
+                        capture_conflicts=locked_conflicts,
+                        error_classification=type(exc).__name__,
+                    )
+                    db.commit()
+                    db.refresh(refreshed)
+                    return refreshed
+            except Exception:
+                db.rollback()
+                raise
         refreshed = db.get(Refund, refund_id)
         if refreshed is not None:
             return refreshed
@@ -773,6 +947,10 @@ def _dispatch_razorpay_refund_and_converge(
 
     if gateway_response.get("currency") != expected_currency:
         raise ValueError("Gateway refund currency mismatch")
+
+    gw_receipt = _extract_gateway_refund_receipt(gateway_response)
+    if gw_receipt is not None and gw_receipt.upper() != refund_number.strip().upper():
+        raise ValueError("Gateway refund receipt mismatch")
 
     try:
         order, seller_orders, _, payment, locked_conflicts, refund = (
@@ -848,7 +1026,7 @@ def _dispatch_razorpay_refund_and_converge(
         else:
             refund.status = (
                 "processing"
-                if require_marketplace and gateway_status == "pending"
+                if (require_marketplace or lock_capture_conflicts) and gateway_status == "pending"
                 else gateway_status
             )
             refund.speed_requested = gateway_response.get(
@@ -872,6 +1050,13 @@ def _dispatch_razorpay_refund_and_converge(
                 payment=payment,
             )
 
+        _invoke_refund_outbox_hook(
+            db,
+            on_before_commit=on_before_commit,
+            event_kind="dispatch_converged",
+            refund=refund,
+            capture_conflicts=locked_conflicts,
+        )
         db.commit()
         db.refresh(refund)
 
@@ -888,6 +1073,7 @@ def _submit_refund_core(
     refund_id: uuid.UUID,
     business_id: uuid.UUID | None,
     require_marketplace: bool = False,
+    require_orphaned: bool = False,
     preserve_processing_on_timeout: bool = False,
 ) -> Refund:
     # --------------------------------------------------
@@ -916,6 +1102,9 @@ def _submit_refund_core(
     if require_marketplace:
         if refund_hint.order_business_id is not None or refund_hint.is_orphaned_capture_refund:
             raise ValueError("Only marketplace refunds are supported here")
+    if require_orphaned:
+        if refund_hint.order_business_id is not None or not refund_hint.is_orphaned_capture_refund:
+            raise ValueError("Only orphaned capture refunds are supported here")
 
     payment_id = refund_hint.payment_id
     order_id = refund_hint.order_id
@@ -928,7 +1117,7 @@ def _submit_refund_core(
     #    strictly from 'pending' before any external gateway call.
     # --------------------------------------------------
     try:
-        order, seller_orders, _, payment, _, refund = (
+        order, seller_orders, _, payment, locked_conflicts, refund = (
             _lock_refund_hierarchy_with_conflicts(
                 db,
                 order_id=order_id,
@@ -950,6 +1139,20 @@ def _submit_refund_core(
             raise ValueError("Refund not found")
         if require_marketplace and refund.is_orphaned_capture_refund:
             raise ValueError("Orphaned capture refunds cannot be submitted here")
+        if require_orphaned and not refund.is_orphaned_capture_refund:
+            raise ValueError("Only orphaned capture refunds are supported here")
+
+        if refund.is_orphaned_capture_refund:
+            matched_conflict = _validate_locked_conflict_associations(
+                order=order,
+                payment=payment,
+                refund=refund,
+                capture_conflicts=locked_conflicts,
+            )
+            if matched_conflict is not None and matched_conflict.status != "open":
+                raise CaptureConflictAlreadyResolvedError(
+                    f"Capture conflict is already resolved with status '{matched_conflict.status}'"
+                )
 
         if refund.provider != "razorpay":
             raise ValueError("Unsupported refund provider")
@@ -967,7 +1170,7 @@ def _submit_refund_core(
         )
 
         refund.status = "processing"
-        expected_currency = payment.currency
+        expected_currency = refund.currency
         amount_in_paise = int(
             (Decimal(str(refund.amount)) * Decimal("100")).quantize(
                 Decimal("1"), rounding=ROUND_HALF_UP
@@ -1024,11 +1227,14 @@ def _sync_missing_marketplace_refund_id(
     payment_id: uuid.UUID,
     hint_provider_payment_id: str | None,
     hint_refund_number: str,
+    require_marketplace: bool = True,
+    require_orphaned: bool = False,
+    on_before_commit: Callable[[Session, dict[str, Any]], None] | None = None,
 ) -> Refund:
     """
-    Safely recover and synchronize a marketplace 'processing' refund whose
-    provider_refund_id is NULL (e.g. after timeout or process crash) using
-    exact receipt matching without ever resubmitting create_razorpay_refund.
+    Safely recover and synchronize a marketplace or orphaned 'processing' refund
+    whose provider_refund_id is NULL (e.g. after timeout or process crash) using
+    exact receipt + exact payment_id matching without resubmitting create_razorpay_refund.
     """
     if not hint_provider_payment_id:
         raise ValueError("Gateway payment ID is missing")
@@ -1073,8 +1279,10 @@ def _sync_missing_marketplace_refund_id(
             raise ValueError("Associated payment not found")
         if not refund:
             raise ValueError("Refund not found")
-        if refund.is_orphaned_capture_refund:
+        if require_marketplace and refund.is_orphaned_capture_refund:
             raise ValueError("Only marketplace refunds are supported here")
+        if require_orphaned and not refund.is_orphaned_capture_refund:
+            raise ValueError("Only orphaned capture refunds are supported here")
 
         if matched is None:
             if refund.status == "processed":
@@ -1097,6 +1305,13 @@ def _sync_missing_marketplace_refund_id(
                     gateway_payload=None,
                     capture_conflicts=locked_conflicts,
                 )
+            _invoke_refund_outbox_hook(
+                db,
+                on_before_commit=on_before_commit,
+                event_kind="sync_missing_id_not_found",
+                refund=refund,
+                capture_conflicts=locked_conflicts,
+            )
             db.commit()
             db.refresh(refund)
             return refund
@@ -1136,6 +1351,7 @@ def _sync_missing_marketplace_refund_id(
                 payment=payment,
                 refund=refund,
                 gateway_payload=matched,
+                capture_conflicts=locked_conflicts,
             )
         elif gateway_status == "failed":
             handle_failed_refund(
@@ -1145,6 +1361,7 @@ def _sync_missing_marketplace_refund_id(
                 payment=payment,
                 refund=refund,
                 gateway_payload=matched,
+                capture_conflicts=locked_conflicts,
             )
         else:
             refund.status = "processing"
@@ -1158,6 +1375,13 @@ def _sync_missing_marketplace_refund_id(
                 payment=payment,
             )
 
+        _invoke_refund_outbox_hook(
+            db,
+            on_before_commit=on_before_commit,
+            event_kind="sync_converged",
+            refund=refund,
+            capture_conflicts=locked_conflicts,
+        )
         db.commit()
         db.refresh(refund)
         return refund
@@ -1172,6 +1396,8 @@ def _sync_refund_status_core(
     refund_id: uuid.UUID,
     business_id: uuid.UUID | None,
     require_marketplace: bool = False,
+    require_orphaned: bool = False,
+    on_before_commit: Callable[[Session, dict[str, Any]], None] | None = None,
 ) -> Refund:
     # --------------------------------------------------
     # 1. Read identifiers without acquiring row locks.
@@ -1184,6 +1410,7 @@ def _sync_refund_status_core(
             Refund.refund_number,
             Refund.status,
             Refund.return_id,
+            Refund.provider_payment_id.label("refund_provider_payment_id"),
             Refund.is_orphaned_capture_refund,
             Payment.order_id,
             Payment.provider_payment_id,
@@ -1203,10 +1430,19 @@ def _sync_refund_status_core(
     if require_marketplace:
         if refund_hint.order_business_id is not None or refund_hint.is_orphaned_capture_refund:
             raise ValueError("Only marketplace refunds are supported here")
+    if require_orphaned:
+        if refund_hint.order_business_id is not None or not refund_hint.is_orphaned_capture_refund:
+            raise ValueError("Only orphaned capture refunds are supported here")
+
+    effective_hint_payment_id = (
+        refund_hint.refund_provider_payment_id
+        if refund_hint.is_orphaned_capture_refund
+        else refund_hint.provider_payment_id
+    )
 
     gateway_refund_id = refund_hint.provider_refund_id
     if not gateway_refund_id:
-        if require_marketplace:
+        if require_marketplace or require_orphaned:
             if refund_hint.status == "processing":
                 return _sync_missing_marketplace_refund_id(
                     db,
@@ -1214,8 +1450,11 @@ def _sync_refund_status_core(
                     order_id=refund_hint.order_id,
                     return_id=refund_hint.return_id,
                     payment_id=refund_hint.payment_id,
-                    hint_provider_payment_id=refund_hint.provider_payment_id,
+                    hint_provider_payment_id=effective_hint_payment_id,
                     hint_refund_number=refund_hint.refund_number,
+                    require_marketplace=require_marketplace,
+                    require_orphaned=require_orphaned,
+                    on_before_commit=on_before_commit,
                 )
             raise ValueError(
                 "Only processing marketplace refunds without a gateway refund ID can be recovered via sync"
@@ -1291,6 +1530,13 @@ def _sync_refund_status_core(
         if gateway_response.get("currency") != refund.currency:
             raise ValueError("Refund currency mismatch")
 
+        gw_receipt = _extract_gateway_refund_receipt(gateway_response)
+        if (
+            gw_receipt is not None
+            and gw_receipt.upper() != refund.refund_number.strip().upper()
+        ):
+            raise ValueError("Gateway refund receipt mismatch")
+
         if refund.status in {"processed", "failed"} and refund.status != gateway_status:
             raise ValueError(
                 "Refund has already reached a different terminal status"
@@ -1319,7 +1565,8 @@ def _sync_refund_status_core(
         else:
             refund.status = (
                 "processing"
-                if require_marketplace and gateway_status == "pending"
+                if (require_marketplace or require_orphaned or refund.is_orphaned_capture_refund)
+                and gateway_status == "pending"
                 else gateway_status
             )
             refund.speed_requested = gateway_response.get(
@@ -1344,6 +1591,13 @@ def _sync_refund_status_core(
                 payment=payment,
             )
 
+        _invoke_refund_outbox_hook(
+            db,
+            on_before_commit=on_before_commit,
+            event_kind="sync_converged",
+            refund=refund,
+            capture_conflicts=locked_conflicts,
+        )
         db.commit()
         db.refresh(refund)
 
@@ -2522,3 +2776,442 @@ def list_seller_order_refunds(
     stmt = apply_sorting(stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order)
     items, total = paginate_select(db, stmt, page=page, page_size=page_size)
     return build_paginated_response(items, total, page, page_size)
+
+
+# =====================================================================
+# ORPHANED CAPTURE REFUNDS (OPTION B)
+# =====================================================================
+
+
+def _validate_gateway_payment_for_orphaned_refund(
+    gateway_payment: dict | None,
+    *,
+    expected_gateway_payment_id: str,
+    expected_provider_order_id: str,
+    expected_captured_amount: Decimal,
+    expected_currency: str,
+) -> Decimal:
+    """
+    Validate live Razorpay payment state before creating an orphaned capture refund,
+    returning the remaining refundable gateway amount in Decimal currency units.
+    """
+    if not isinstance(gateway_payment, dict):
+        raise GatewayPaymentNotCapturedError("Invalid gateway payment response")
+
+    gw_id = (gateway_payment.get("id") or "").strip()
+    if gw_id != expected_gateway_payment_id:
+        raise GatewayPaymentMismatchError("Gateway payment ID mismatch")
+
+    gw_order_id = (gateway_payment.get("order_id") or "").strip()
+    if gw_order_id != expected_provider_order_id:
+        raise GatewayPaymentMismatchError(
+            "Gateway payment does not belong to expected Razorpay order"
+        )
+
+    gw_currency = (gateway_payment.get("currency") or "").strip().upper()
+    if gw_currency != expected_currency.upper():
+        raise GatewayPaymentMismatchError("Gateway payment currency mismatch")
+
+    gw_status = (gateway_payment.get("status") or "").strip().lower()
+    if gw_status == "refunded":
+        raise GatewayPaymentNotCapturedError(
+            "Gateway payment has already been fully refunded"
+        )
+    if gw_status != "captured" or gateway_payment.get("captured") is False:
+        raise GatewayPaymentNotCapturedError(
+            f"Gateway payment status is '{gw_status or None}', expected 'captured'"
+        )
+
+    raw_amount = gateway_payment.get("amount")
+    if raw_amount is None or isinstance(raw_amount, bool) or not isinstance(raw_amount, int):
+        raise GatewayPaymentMismatchError("Gateway payment amount missing or invalid")
+
+    expected_paise = int(
+        (expected_captured_amount * Decimal("100")).quantize(
+            Decimal("1"), rounding=ROUND_HALF_UP
+        )
+    )
+    if raw_amount != expected_paise:
+        raise GatewayPaymentMismatchError("Gateway payment amount mismatch")
+
+    raw_refunded = gateway_payment.get("amount_refunded")
+    if raw_refunded is None:
+        refunded_paise = 0
+    elif isinstance(raw_refunded, bool) or not isinstance(raw_refunded, int):
+        raise GatewayPaymentNotCapturedError("Invalid gateway amount_refunded value")
+    else:
+        refunded_paise = raw_refunded
+
+    if refunded_paise < 0 or refunded_paise > expected_paise:
+        raise GatewayPaymentNotCapturedError("Invalid gateway amount_refunded balance")
+
+    remaining = (
+        (Decimal(expected_paise) - Decimal(refunded_paise)) / Decimal("100")
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    if remaining <= Decimal("0.00"):
+        raise GatewayPaymentNotCapturedError(
+            "Gateway payment has no remaining refundable balance"
+        )
+    return remaining
+
+
+def initiate_orphaned_capture_refund(
+    db: Session,
+    *,
+    conflict_id: uuid.UUID,
+    actor_user: User | None,
+    amount: Decimal | None = None,
+    reason: str | None = None,
+    resolution_notes: str | None = None,
+    speed_requested: str = "normal",
+    expected_payment_id: uuid.UUID | None = None,
+    expected_order_id: uuid.UUID | None = None,
+    on_before_commit: Callable[[Session, dict[str, Any]], None] | None = None,
+) -> Refund:
+    """
+    Safely initiate and dispatch an admin-only Option B refund for an open
+    PaymentCaptureConflict using the exact captured conflict.gateway_payment_id.
+
+    Follows the canonical lock order:
+      Order -> SellerOrder (id ASC) -> Return (id ASC) -> Payment (id ASC)
+      -> PaymentCaptureConflict (id ASC) -> Refund (id ASC),
+    committing the 'processing' Refund BEFORE calling Razorpay outside DB locks.
+    Only confirmed gateway processed outcomes transition conflict to 'refunded'.
+    """
+    admin = _require_marketplace_admin(actor_user)
+
+    if speed_requested not in {"normal", "optimum"}:
+        raise ValueError("Invalid refund speed requested")
+
+    quant_requested: Decimal | None = None
+    if amount is not None:
+        quant_requested = _require_decimal(amount, "amount").quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        if quant_requested <= Decimal("0.00"):
+            raise ValueError("Refund amount must be positive")
+
+    # ------------------------------------------------------------------
+    # Phase 1: Unlocked hint read + close read snapshot before Razorpay
+    # ------------------------------------------------------------------
+    hint = db.execute(
+        select(
+            PaymentCaptureConflict.id.label("conflict_id"),
+            PaymentCaptureConflict.payment_id,
+            PaymentCaptureConflict.order_id,
+            PaymentCaptureConflict.provider.label("conflict_provider"),
+            PaymentCaptureConflict.provider_order_id.label("conflict_provider_order_id"),
+            PaymentCaptureConflict.gateway_payment_id,
+            PaymentCaptureConflict.captured_amount,
+            PaymentCaptureConflict.currency.label("conflict_currency"),
+            PaymentCaptureConflict.status.label("conflict_status"),
+            Payment.provider.label("payment_provider"),
+            Payment.provider_order_id.label("payment_provider_order_id"),
+            Payment.currency.label("payment_currency"),
+            Order.currency.label("order_currency"),
+        )
+        .join(Payment, Payment.id == PaymentCaptureConflict.payment_id)
+        .join(Order, Order.id == PaymentCaptureConflict.order_id)
+        .where(PaymentCaptureConflict.id == conflict_id)
+    ).one_or_none()
+    db.rollback()
+
+    if hint is None:
+        raise CaptureConflictNotFoundError("Payment capture conflict not found")
+
+    if expected_payment_id is not None and hint.payment_id != expected_payment_id:
+        raise RecoveryEligibilityError("Conflict does not belong to the requested payment")
+    if expected_order_id is not None and hint.order_id != expected_order_id:
+        raise RecoveryEligibilityError("Conflict does not belong to the requested order")
+
+    if hint.conflict_status != "open":
+        raise CaptureConflictAlreadyResolvedError(
+            f"Capture conflict is already resolved with status '{hint.conflict_status}'"
+        )
+
+    if (
+        (hint.conflict_provider or "").strip().lower() != "razorpay"
+        or (hint.payment_provider or "").strip().lower() != "razorpay"
+    ):
+        raise GatewayPaymentMismatchError("Unsupported provider for orphaned capture refund")
+
+    gateway_payment_id = (hint.gateway_payment_id or "").strip()
+    if not gateway_payment_id:
+        raise GatewayPaymentMismatchError("Captured gateway payment ID is missing")
+
+    expected_provider_order_id = (hint.payment_provider_order_id or "").strip()
+    conflict_provider_order_id = (hint.conflict_provider_order_id or "").strip()
+    if not expected_provider_order_id:
+        raise GatewayPaymentMismatchError("Original provider order ID is missing")
+    if conflict_provider_order_id and conflict_provider_order_id != expected_provider_order_id:
+        raise GatewayPaymentMismatchError("Conflict provider order ID mismatch")
+
+    expected_captured_amount = Decimal(str(hint.captured_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    if expected_captured_amount <= Decimal("0.00"):
+        raise GatewayPaymentMismatchError("Captured conflict amount must be positive")
+
+    expected_currency = (hint.conflict_currency or "").strip().upper()
+    if (
+        not expected_currency
+        or (hint.payment_currency or "").strip().upper() != expected_currency
+        or (hint.order_currency or "").strip().upper() != expected_currency
+    ):
+        raise GatewayPaymentMismatchError("Conflict currency mismatch")
+
+    if quant_requested is not None and quant_requested > expected_captured_amount:
+        raise ValueError("Refund amount exceeds captured payment balance")
+
+    hint_order_id = hint.order_id
+    hint_payment_id = hint.payment_id
+
+    # ------------------------------------------------------------------
+    # Phase 2: External gateway verification OUTSIDE DB locks
+    # ------------------------------------------------------------------
+    gateway_payment = fetch_razorpay_payment(gateway_payment_id)
+    gateway_remaining = _validate_gateway_payment_for_orphaned_refund(
+        gateway_payment,
+        expected_gateway_payment_id=gateway_payment_id,
+        expected_provider_order_id=expected_provider_order_id,
+        expected_captured_amount=expected_captured_amount,
+        expected_currency=expected_currency,
+    )
+
+    # ------------------------------------------------------------------
+    # Phase 3 (TX1): Canonical locks, revalidate, persist 'processing' Refund
+    # ------------------------------------------------------------------
+    try:
+        order, _, _, payment, locked_conflicts, _ = (
+            _lock_refund_hierarchy_with_conflicts(
+                db,
+                order_id=hint_order_id,
+                return_id=None,
+                payment_id=hint_payment_id,
+                refund_id=None,
+                business_id=None,
+                lock_capture_conflicts=True,
+            )
+        )
+        if order is None:
+            raise ValueError("Associated order not found")
+        if order.business_id is not None:
+            raise ValueError("Only marketplace orders are eligible for orphaned capture refunds")
+        if payment is None or payment.order_id != order.id:
+            raise ValueError("Associated payment not found")
+
+        conflict = next((c for c in locked_conflicts if c.id == conflict_id), None)
+        if conflict is None or conflict.payment_id != payment.id or conflict.order_id != order.id:
+            raise CaptureConflictNotFoundError("Payment capture conflict not found")
+
+        # Lock existing Refund rows strictly after PaymentCaptureConflict (id ASC)
+        order_refunds = (
+            db.execute(
+                select(Refund)
+                .where(Refund.order_id == order.id)
+                .order_by(Refund.id.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+
+        if conflict.status != "open":
+            raise CaptureConflictAlreadyResolvedError(
+                f"Capture conflict is already resolved with status '{conflict.status}'"
+            )
+        if conflict.recovery_refund_id is not None:
+            raise ValueError("Capture conflict is already linked to a recovery refund")
+
+        live_gpid = (conflict.gateway_payment_id or "").strip()
+        live_currency = (conflict.currency or "").strip().upper()
+        live_captured = Decimal(str(conflict.captured_amount)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        live_provider_order_id = (payment.provider_order_id or "").strip()
+
+        if (
+            live_gpid != gateway_payment_id
+            or (conflict.provider or "").strip().lower() != "razorpay"
+            or (payment.provider or "").strip().lower() != "razorpay"
+            or not live_provider_order_id
+            or (
+                conflict.provider_order_id
+                and conflict.provider_order_id.strip() != live_provider_order_id
+            )
+        ):
+            raise GatewayPaymentMismatchError("Conflict provider identifiers mismatch under lock")
+
+        if (
+            live_captured <= Decimal("0.00")
+            or live_currency != expected_currency
+            or (payment.currency or "").strip().upper() != live_currency
+            or (order.currency or "").strip().upper() != live_currency
+        ):
+            raise GatewayPaymentMismatchError("Conflict currency or amount mismatch under lock")
+
+        if order.payment_status != "unpaid":
+            raise ValueError("Cannot create orphaned capture refund for an already paid order")
+
+        if payment.status != "failed":
+            raise RecoveryEligibilityError(
+                f"Original payment must remain 'failed' for orphaned refund, got '{payment.status}'"
+            )
+
+        # Reject if any competing captured/refunded Payment exists on parent order
+        competing_captured = db.execute(
+            select(Payment.id)
+            .where(
+                Payment.order_id == order.id,
+                Payment.id != payment.id,
+                Payment.status.in_(("captured", "partially_refunded", "refunded")),
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if competing_captured is not None:
+            raise CompetingPaymentError(
+                "Another payment on this order is already captured or refunded"
+            )
+
+        # Reject if captured gateway payment ID belongs to another local Payment
+        other_owner = db.execute(
+            select(Payment.id)
+            .where(
+                Payment.provider == payment.provider,
+                Payment.provider_payment_id == gateway_payment_id,
+                Payment.id != payment.id,
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if other_owner is not None:
+            raise DuplicateGatewayPaymentOwnershipError(
+                "Captured gateway payment ID is already associated with another payment"
+            )
+
+        # Prevent duplicate orphaned refund creation or interference from ordinary refunds
+        for existing_ref in order_refunds:
+            if not existing_ref.is_orphaned_capture_refund and existing_ref.status in {
+                "pending",
+                "processing",
+                "processed",
+            }:
+                raise ValueError("An existing non-orphaned refund blocks orphaned capture refund")
+            if (
+                existing_ref.is_orphaned_capture_refund
+                and existing_ref.payment_id == payment.id
+                and (existing_ref.provider_payment_id or "").strip() == gateway_payment_id
+                and existing_ref.status in {"pending", "processing", "processed"}
+            ):
+                raise ValueError(
+                    "An orphaned capture refund has already been initiated for this conflict"
+                )
+
+        remaining_refundable = min(live_captured, gateway_remaining)
+        refund_amount = (
+            remaining_refundable if quant_requested is None else quant_requested
+        )
+        if refund_amount <= Decimal("0.00"):
+            raise ValueError("Refund amount must be positive")
+        if refund_amount > remaining_refundable:
+            raise ValueError("Refund amount exceeds remaining refundable captured balance")
+
+        clean_reason = (reason or resolution_notes or "").strip() or (
+            f"Orphaned capture refund for conflict {conflict.id}"
+        )
+        clean_notes = (resolution_notes or reason or "").strip() or clean_reason
+
+        refund = Refund(
+            payment_id=payment.id,
+            order_id=order.id,
+            seller_order_id=None,
+            return_id=None,
+            refund_number=generate_refund_number(),
+            provider="razorpay",
+            provider_payment_id=gateway_payment_id,
+            amount=refund_amount,
+            commissionable_refund_amount=Decimal("0.00"),
+            currency=live_currency,
+            status="processing",
+            speed_requested=speed_requested,
+            reason=clean_reason,
+            initiated_by_user_id=admin.id,
+            refund_type="orphaned_capture",
+            is_orphaned_capture_refund=True,
+        )
+        db.add(refund)
+
+        # Record authorizing admin metadata while strictly keeping conflict 'open' until processed
+        conflict.resolved_by_user_id = admin.id
+        conflict.resolution_notes = clean_notes
+
+        amount_in_paise = int(
+            (refund_amount * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+        refund_number = refund.refund_number
+        db.commit()
+        db.refresh(refund)
+        refund_id = refund.id
+    except Exception:
+        db.rollback()
+        raise
+
+    # ------------------------------------------------------------------
+    # Phase 4: Submit refund to Razorpay OUTSIDE DB locks & converge
+    # ------------------------------------------------------------------
+    return _dispatch_razorpay_refund_and_converge(
+        db,
+        refund_id=refund_id,
+        order_id=hint_order_id,
+        return_id=None,
+        payment_id=hint_payment_id,
+        business_id=None,
+        gateway_payment_id=gateway_payment_id,
+        expected_currency=live_currency,
+        amount_in_paise=amount_in_paise,
+        refund_number=refund_number,
+        speed_requested=speed_requested,
+        require_marketplace=False,
+        preserve_processing_on_timeout=True,
+        lock_capture_conflicts=True,
+        on_before_commit=on_before_commit,
+    )
+
+
+def submit_orphaned_capture_refund(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    actor_user: User | None,
+) -> Refund:
+    """Admin-only submission for a still-pending orphaned capture refund draft."""
+    _require_marketplace_admin(actor_user)
+    return _submit_refund_core(
+        db,
+        refund_id=refund_id,
+        business_id=None,
+        require_marketplace=False,
+        require_orphaned=True,
+        preserve_processing_on_timeout=True,
+    )
+
+
+def sync_orphaned_capture_refund(
+    db: Session,
+    *,
+    refund_id: uuid.UUID,
+    actor_user: User | None,
+    on_before_commit: Callable[[Session, dict[str, Any]], None] | None = None,
+) -> Refund:
+    """Admin-only status sync / missing-refund-ID recovery for an orphaned capture refund."""
+    _require_marketplace_admin(actor_user)
+    return _sync_refund_status_core(
+        db,
+        refund_id=refund_id,
+        business_id=None,
+        require_marketplace=False,
+        require_orphaned=True,
+        on_before_commit=on_before_commit,
+    )

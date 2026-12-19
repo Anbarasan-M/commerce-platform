@@ -113,9 +113,9 @@ def get_stale_refund_candidates(
     Return (refund_id, status) pairs for stale unresolved Razorpay refunds.
 
     Includes:
-      - pending/processing refunds with a stored provider_refund_id
-      - marketplace processing refunds whose provider_refund_id is NULL (e.g. submit timeout)
-        when parent Payment has provider_payment_id for exact receipt-based recovery.
+      - pending/processing refunds with a stored provider_refund_id (including orphaned refunds)
+      - marketplace or orphaned processing refunds whose provider_refund_id is NULL
+        when exact gateway payment attribution exists for receipt-based recovery.
     """
     if batch_size <= 0:
         raise ValueError("refund_batch_size must be greater than 0")
@@ -136,8 +136,16 @@ def get_stale_refund_candidates(
                     Order.business_id.is_(None),
                     Refund.status == "processing",
                     Refund.provider_refund_id.is_(None),
-                    Refund.is_orphaned_capture_refund.is_(False),
-                    Payment.provider_payment_id.is_not(None),
+                    or_(
+                        and_(
+                            Refund.is_orphaned_capture_refund.is_(False),
+                            Payment.provider_payment_id.is_not(None),
+                        ),
+                        and_(
+                            Refund.is_orphaned_capture_refund.is_(True),
+                            Refund.provider_payment_id.is_not(None),
+                        ),
+                    ),
                 ),
             ),
         )

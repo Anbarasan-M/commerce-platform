@@ -128,18 +128,35 @@ def run_reconciliation_cycle(
                 refund_batch_size=refund_batch_size,
                 stop_event=stop_event,
             )
+            audit_outbox_summary = None
+            if isinstance(db, Session):
+                from app.services.capture_conflict_service import (
+                    process_pending_admin_audit_outbox,
+                )
+
+                audit_outbox_summary = process_pending_admin_audit_outbox(
+                    db,
+                    stop_event=stop_event,
+                )
+
             reconciliation_cycle_duration_seconds.observe(
                 time.perf_counter() - cycle_start
             )
             record_worker_heartbeat("reconciliation_worker", healthy=True)
+            final_result = (
+                {**result, "admin_audit_outbox": audit_outbox_summary}
+                if audit_outbox_summary is not None
+                and audit_outbox_summary.get("scanned", 0) > 0
+                else result
+            )
             finish_job_run(
                 db,
                 run_id,
                 status="succeeded",
                 started_at=run_started_at,
-                summary=result,
+                summary=final_result,
             )
-            return result
+            return final_result
         except Exception as exc:
             worker_execution_failures_total.inc(job_name="reconciliation_worker")
             record_worker_heartbeat("reconciliation_worker", healthy=False)

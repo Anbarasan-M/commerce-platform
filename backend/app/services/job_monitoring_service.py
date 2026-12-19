@@ -8,6 +8,7 @@ from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.admin_audit_outbox import AdminAuditOutbox
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.reconciliation_log import ReconciliationLog
 from app.models.worker_job_run import WorkerJobRun
@@ -323,6 +324,33 @@ def get_reconciliation_monitoring_stats(db: Session) -> dict[str, Any]:
 
     duration_metrics = _job_duration_metrics(db, "reconciliation_worker")
 
+    audit_counts = db.execute(
+        select(
+            func.count(
+                case(
+                    (AdminAuditOutbox.delivered_at.is_(None), AdminAuditOutbox.id),
+                    else_=None,
+                )
+            ),
+            func.count(
+                case(
+                    (
+                        (AdminAuditOutbox.delivered_at.is_(None))
+                        & (AdminAuditOutbox.attempt_count > 0),
+                        AdminAuditOutbox.id,
+                    ),
+                    else_=None,
+                )
+            ),
+            func.count(
+                case(
+                    (AdminAuditOutbox.delivered_at.is_not(None), AdminAuditOutbox.id),
+                    else_=None,
+                )
+            ),
+        )
+    ).one()
+
     return {
         "payment_attempts": payment_attempts,
         "refund_attempts": refund_attempts,
@@ -333,6 +361,9 @@ def get_reconciliation_monitoring_stats(db: Session) -> dict[str, Any]:
         "last_successful_execution_at": (
             last_success.isoformat() if last_success is not None else None
         ),
+        "pending_admin_audits": int(audit_counts[0] or 0),
+        "failed_admin_audit_deliveries": int(audit_counts[1] or 0),
+        "delivered_admin_audits": int(audit_counts[2] or 0),
         **duration_metrics,
     }
 

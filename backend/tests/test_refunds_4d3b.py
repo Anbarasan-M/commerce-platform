@@ -1251,7 +1251,7 @@ def test_missing_provider_refund_id_reconciliation_and_stale_candidates(
         is_orphaned_capture_refund=False,
         updated_at=old_ts,
     )
-    # 2. Orphaned-capture refund missing provider_refund_id (must NOT enter stale runner yet)
+    # 2. Orphaned-capture refund missing provider_refund_id (participates in Option B stale runner)
     orphan_missing = Refund(
         payment_id=payment.id,
         order_id=scenario["order"].id,
@@ -1334,13 +1334,13 @@ def test_missing_provider_refund_id_reconciliation_and_stale_candidates(
     db_session.add(leg_missing)
     db_session.commit()
 
-    # Candidate query selects ONLY mp_missing!
+    # Candidate query selects marketplace and orphaned missing-ID refunds (never legacy)!
     candidates = reconciliation_runner.get_stale_refund_candidates(
         db_session, stale_minutes=30, batch_size=50
     )
     candidate_ids = {row[0] for row in candidates}
     assert mp_missing.id in candidate_ids
-    assert orphan_missing.id not in candidate_ids
+    assert orphan_missing.id in candidate_ids
     assert leg_missing.id not in candidate_ids
 
     # Legacy reconcile_refund still raises exact legacy error

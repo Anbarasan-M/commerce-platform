@@ -239,6 +239,11 @@ refunds_processed_total = Counter(
     "refunds_processed_total",
     "Total refunds processed",
 )
+admin_conflict_audit_failures_total = Counter(
+    "admin_conflict_audit_failures_total",
+    "Total admin capture conflict audit persistence failures",
+    label_names=("action",),
+)
 
 _ALL_METRICS = (
     http_requests_total,
@@ -256,6 +261,7 @@ _ALL_METRICS = (
     checkout_failures_total,
     payments_captured_total,
     refunds_processed_total,
+    admin_conflict_audit_failures_total,
 )
 
 
@@ -355,6 +361,18 @@ def render_prometheus_metrics(db: Session, *, engine: Engine) -> str:
     for job_name, info in worker_status.items():
         worker_failures_gauge.set(info["consecutive_failures"], job_name=job_name)
 
+    audit_outbox_pending_gauge = Gauge(
+        "admin_audit_outbox_pending",
+        "Pending undelivered admin conflict audit outbox entries",
+    )
+    audit_outbox_pending_gauge.set(recon_stats["pending_admin_audits"])
+
+    audit_outbox_failed_gauge = Gauge(
+        "admin_audit_outbox_failed_deliveries",
+        "Pending admin conflict audit outbox entries with prior failed delivery attempts",
+    )
+    audit_outbox_failed_gauge.set(recon_stats["failed_admin_audit_deliveries"])
+
     lines: list[str] = []
     for metric in (
         *_ALL_METRICS,
@@ -364,6 +382,8 @@ def render_prometheus_metrics(db: Session, *, engine: Engine) -> str:
         wh_expired_gauge,
         recon_gauge,
         worker_failures_gauge,
+        audit_outbox_pending_gauge,
+        audit_outbox_failed_gauge,
     ):
         lines.extend(metric.render())
     return "\n".join(lines) + "\n"
