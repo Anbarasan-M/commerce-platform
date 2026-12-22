@@ -2737,6 +2737,46 @@ def list_customer_order_refunds(
     return build_paginated_response(items, total, page, page_size)
 
 
+def lookup_guest_order_refunds(
+    db: Session,
+    *,
+    order_number: str,
+    customer_email: str,
+    status: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+) -> dict:
+    """Read-only guest refund lookup enforcing Order.customer_id IS NULL and business_id IS NULL."""
+    order_id = db.execute(
+        select(Order.id).where(
+            Order.order_number == order_number.strip().upper(),
+            Order.customer_email == customer_email.strip().lower(),
+            Order.business_id.is_(None),
+            Order.customer_id.is_(None),
+        )
+    ).scalar_one_or_none()
+    if order_id is None:
+        raise ValueError("Order not found")
+
+    stmt = (
+        select(Refund)
+        .join(Payment, Payment.id == Refund.payment_id)
+        .where(
+            Refund.order_id == order_id,
+            Payment.order_id == order_id,
+            Refund.is_orphaned_capture_refund.is_(False),
+        )
+    )
+    if status:
+        stmt = stmt.where(Refund.status == status)
+
+    stmt = apply_sorting(stmt, Refund, REFUND_SORT_COLUMNS, sort_by, sort_order)
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    return build_paginated_response(items, total, page, page_size)
+
+
 def list_seller_order_refunds(
     db: Session,
     *,

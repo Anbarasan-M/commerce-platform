@@ -20,6 +20,10 @@ class GuestPaymentOrderRequest(BaseModel):
     customer_email: EmailStr
 
 
+class GuestPaymentLookupRequest(BaseModel):
+    customer_email: EmailStr
+
+
 class PaymentResponse(BaseModel):
     id: UUID
     order_id: UUID
@@ -29,6 +33,7 @@ class PaymentResponse(BaseModel):
     provider: str
     provider_order_id: str | None
     provider_payment_id: str | None
+    razorpay_key_id: str | None = None
     amount: Decimal
     currency: str
     status: str

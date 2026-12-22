@@ -19,6 +19,7 @@ from app.api.dependencies import (
 )
 
 from app.schemas.shipment import (
+    ShipmentCancelRequest,
     ShipmentCreate,
     ShipmentListResponse,
     ShipmentResponse,
@@ -28,6 +29,8 @@ from app.schemas.shipment import (
 )
 
 from app.services.shipment_service import (
+    ShipmentStateConflictError,
+    cancel_shipment,
     create_shipment,
     update_shipment_status,
     get_business_shipments,
@@ -217,3 +220,39 @@ def get_tracking_history(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(error),
         )
+
+
+# 6. Cancel unshipped shipment (idempotent)
+
+@router.post(
+    "/{business_id}/shipments/{shipment_id}/cancel",
+    response_model=ShipmentResponse,
+)
+def cancel_business_shipment(
+    business_id: UUID,
+    shipment_id: UUID,
+    payload: ShipmentCancelRequest,
+    db: Session = Depends(get_db),
+    membership=Depends(
+        require_business_role(["owner", "admin", "staff"])
+    ),
+):
+    try:
+        return cancel_shipment(
+            db=db,
+            business_id=membership.business_id,
+            shipment_id=shipment_id,
+            reason=payload.reason,
+        )
+    except ShipmentStateConflictError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        )
+    except ValueError as error:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in str(error).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=str(error))

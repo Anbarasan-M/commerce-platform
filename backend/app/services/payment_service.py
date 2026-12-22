@@ -1197,6 +1197,195 @@ def initiate_marketplace_payment(
         raise
 
 
+class PaymentStateConflictError(ValueError):
+    """Raised when payment or reservation state prevents resuming or retrying a payment."""
+
+
+def _has_valid_unexpired_marketplace_reservations(
+    db: Session,
+    order_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True iff the marketplace order has active unexpired reservations."""
+    from app.models.inventory_reservation import InventoryReservation
+
+    current_now = now or datetime.now(timezone.utc)
+    rows = (
+        db.execute(
+            select(InventoryReservation.status, InventoryReservation.expires_at).where(
+                InventoryReservation.marketplace_order_id == order_id
+            )
+        ).all()
+    )
+    if not rows:
+        return False
+    for res_status, exp_at in rows:
+        if res_status not in {"reserved", "partially_consumed"}:
+            return False
+        exp_utc = (
+            exp_at.replace(tzinfo=timezone.utc)
+            if exp_at.tzinfo is None
+            else exp_at.astimezone(timezone.utc)
+        )
+        if exp_utc <= current_now:
+            return False
+    return True
+
+
+def _serialize_razorpay_order_response(
+    payment: Payment,
+    *,
+    razorpay_order_id: str,
+    amount_in_paise: int,
+    currency: str,
+    resumed: bool = False,
+) -> dict:
+    return {
+        "payment_id": payment.id,
+        "payment_number": payment.payment_number,
+        "razorpay_key_id": settings.RAZORPAY_KEY_ID,
+        "razorpay_order_id": razorpay_order_id,
+        "amount": amount_in_paise,
+        "currency": currency,
+        "status": payment.status,
+        "resumed": resumed,
+    }
+
+
+def _load_locked_marketplace_order_for_actor(
+    db: Session,
+    *,
+    order_id: uuid.UUID | None = None,
+    customer_id: uuid.UUID | None = None,
+    guest_order_number: str | None = None,
+    guest_email: str | None = None,
+) -> Order:
+    stmt = select(Order).where(Order.business_id.is_(None))
+    if customer_id is not None and order_id is not None:
+        stmt = stmt.where(
+            Order.id == order_id,
+            Order.customer_id == customer_id,
+        )
+    elif guest_order_number is not None and guest_email is not None:
+        stmt = stmt.where(
+            Order.order_number == guest_order_number.strip().upper(),
+            Order.customer_email == guest_email.strip().lower(),
+            Order.customer_id.is_(None),
+        )
+    else:
+        raise ValueError("Order lookup parameters missing")
+
+    order = db.execute(
+        stmt.execution_options(populate_existing=True).with_for_update()
+    ).scalar_one_or_none()
+    if not order:
+        raise ValueError("Order not found")
+
+    db.execute(
+        select(SellerOrder)
+        .where(SellerOrder.marketplace_order_id == order.id)
+        .order_by(SellerOrder.id.asc())
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalars().all()
+    return order
+
+
+def resume_or_initiate_marketplace_payment(
+    db: Session,
+    *,
+    order_id: uuid.UUID | None = None,
+    customer_id: uuid.UUID | None = None,
+    guest_order_number: str | None = None,
+    guest_email: str | None = None,
+    provider: str = "razorpay",
+) -> tuple[Payment, bool]:
+    """
+    Safely resume an eligible active payment or create a new attempt after failure.
+
+    Returns (payment, resumed_flag). Holds canonical locks Order -> SellerOrder (id ASC)
+    -> Payment (id ASC) -> Inventory -> InventoryReservation without calling Razorpay.
+    """
+    try:
+        order = _load_locked_marketplace_order_for_actor(
+            db,
+            order_id=order_id,
+            customer_id=customer_id,
+            guest_order_number=guest_order_number,
+            guest_email=guest_email,
+        )
+        if order.status == "cancelled":
+            raise ValueError("Cannot pay for a cancelled order")
+        if order.status in {"shipped", "delivered"}:
+            raise ValueError("Cannot initiate payment for an already shipped order")
+        if order.payment_status == "paid":
+            raise ValueError("Order has already been paid")
+
+        active_payments = (
+            db.execute(
+                select(Payment)
+                .where(
+                    Payment.order_id == order.id,
+                    Payment.status.in_(["pending", "initiated", "authorized"]),
+                )
+                .order_by(Payment.id.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        if active_payments:
+            authorized = next(
+                (p for p in active_payments if p.status == "authorized"), None
+            )
+            if authorized is not None:
+                raise PaymentStateConflictError(
+                    "An authorized payment attempt is already awaiting capture"
+                )
+
+            initiated = next(
+                (
+                    p
+                    for p in active_payments
+                    if p.status == "initiated" and p.provider_order_id
+                ),
+                None,
+            )
+            if initiated is not None:
+                if not _has_valid_unexpired_marketplace_reservations(db, order.id):
+                    raise PaymentStateConflictError(
+                        "Inventory reservations have expired; payment attempt cannot be resumed"
+                    )
+                return initiated, True
+
+            pending = next((p for p in active_payments if p.status == "pending"), None)
+            if pending is not None:
+                if not _has_valid_unexpired_marketplace_reservations(db, order.id):
+                    ensure_reservations_for_marketplace_order(db, order.id)
+                    if not _has_valid_unexpired_marketplace_reservations(db, order.id):
+                        raise PaymentStateConflictError(
+                            "Inventory reservations have expired; payment attempt cannot be resumed"
+                        )
+                    db.commit()
+                    db.refresh(pending)
+                return pending, True
+
+        # No resumable active payment exists: re-reserve released stock and create a new attempt.
+        payment = _create_payment_for_locked_order(
+            db,
+            order=order,
+            provider=provider,
+            business_id=None,
+            store_id=None,
+        )
+        return payment, False
+    except Exception:
+        db.rollback()
+        raise
+
+
 def create_marketplace_razorpay_order(
     db: Session,
     *,
@@ -1205,9 +1394,16 @@ def create_marketplace_razorpay_order(
     guest_order_number: str | None = None,
     guest_email: str | None = None,
 ) -> dict:
+    """
+    Create or safely resume a Razorpay order for a marketplace Payment.
+
+    Performs the external Razorpay API call strictly outside database transactions and row locks,
+    then reacquires canonical Order -> SellerOrder (id ASC) -> Payment (id ASC) locks and revalidates.
+    """
+    # Phase 1: validate & lock in canonical order without calling Razorpay.
     try:
-        stmt = (
-            select(Payment)
+        hint_stmt = (
+            select(Payment.id, Payment.order_id)
             .join(Order, Order.id == Payment.order_id)
             .where(
                 Payment.id == payment_id,
@@ -1215,9 +1411,9 @@ def create_marketplace_razorpay_order(
             )
         )
         if customer_id is not None:
-            stmt = stmt.where(Order.customer_id == customer_id)
+            hint_stmt = hint_stmt.where(Order.customer_id == customer_id)
         elif guest_order_number is not None and guest_email is not None:
-            stmt = stmt.where(
+            hint_stmt = hint_stmt.where(
                 Order.order_number == guest_order_number.strip().upper(),
                 Order.customer_email == guest_email.strip().lower(),
                 Order.customer_id.is_(None),
@@ -1225,13 +1421,135 @@ def create_marketplace_razorpay_order(
         else:
             raise ValueError("Authorization context missing")
 
+        hint = db.execute(hint_stmt).one_or_none()
+        if not hint:
+            raise ValueError("Payment not found")
+
+        order = _load_locked_marketplace_order_for_actor(
+            db,
+            order_id=hint.order_id if customer_id is not None else None,
+            customer_id=customer_id,
+            guest_order_number=guest_order_number,
+            guest_email=guest_email,
+        )
         payment = db.execute(
-            stmt.execution_options(populate_existing=True).with_for_update()
+            select(Payment)
+            .where(Payment.id == payment_id, Payment.order_id == order.id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
         ).scalar_one_or_none()
         if not payment:
             raise ValueError("Payment not found")
 
-        return _create_razorpay_order_for_locked_payment(db, payment)
+        if order.status == "cancelled":
+            raise ValueError("Cannot pay for a cancelled order")
+        if order.status in {"shipped", "delivered"}:
+            raise ValueError("Cannot initiate payment for an already shipped order")
+        if order.payment_status == "paid":
+            raise ValueError("Order has already been paid")
+        if payment.provider != "razorpay":
+            raise ValueError("Unsupported payment provider")
+
+        # Safely resume an already-initiated valid payment without creating a duplicate Razorpay order.
+        if payment.status == "initiated" and payment.provider_order_id:
+            if not _has_valid_unexpired_marketplace_reservations(db, order.id):
+                raise PaymentStateConflictError(
+                    "Inventory reservations have expired; payment attempt cannot be resumed"
+                )
+            resumed_payload = _serialize_razorpay_order_response(
+                payment,
+                razorpay_order_id=payment.provider_order_id,
+                amount_in_paise=int(payment.amount * 100),
+                currency=payment.currency,
+                resumed=True,
+            )
+            db.rollback()
+            return resumed_payload
+
+        if payment.status != "pending":
+            raise ValueError("Only pending payments can be initiated")
+
+        if not _has_valid_unexpired_marketplace_reservations(db, order.id):
+            raise PaymentStateConflictError(
+                "Inventory reservations have expired; payment attempt cannot be initiated"
+            )
+
+        payment_number = payment.payment_number
+        order_id = payment.order_id
+        amount_in_paise = int(payment.amount * 100)
+        currency = payment.currency
+        db.rollback()
+    except Exception:
+        db.rollback()
+        raise
+
+    # Phase 2: external Razorpay API call outside any DB transaction or row lock.
+    client = get_razorpay_client()
+    razorpay_order = client.order.create(
+        data={
+            "amount": amount_in_paise,
+            "currency": currency,
+            "receipt": payment_number,
+            "notes": {
+                "payment_id": str(payment_id),
+                "order_id": str(order_id),
+            },
+        }
+    )
+
+    # Phase 3: reacquire canonical locks, revalidate, and commit atomically.
+    try:
+        order = _load_locked_marketplace_order_for_actor(
+            db,
+            order_id=order_id if customer_id is not None else None,
+            customer_id=customer_id,
+            guest_order_number=guest_order_number,
+            guest_email=guest_email,
+        )
+        payment = db.execute(
+            select(Payment)
+            .where(Payment.id == payment_id, Payment.order_id == order.id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if not payment:
+            raise ValueError("Payment not found")
+
+        if payment.status == "initiated" and payment.provider_order_id:
+            payload = _serialize_razorpay_order_response(
+                payment,
+                razorpay_order_id=payment.provider_order_id,
+                amount_in_paise=int(payment.amount * 100),
+                currency=payment.currency,
+                resumed=True,
+            )
+            db.rollback()
+            return payload
+
+        if order.status == "cancelled":
+            raise ValueError("Cannot pay for a cancelled order")
+        if order.status in {"shipped", "delivered"}:
+            raise ValueError("Cannot initiate payment for an already shipped order")
+        if order.payment_status == "paid":
+            raise ValueError("Order has already been paid")
+        if payment.status != "pending":
+            raise ValueError("Only pending payments can be initiated")
+
+        payment.provider_order_id = razorpay_order["id"]
+        payment.status = "initiated"
+        payment.gateway_response = {
+            "razorpay_order_status": razorpay_order["status"],
+        }
+        db.commit()
+        db.refresh(payment)
+
+        return _serialize_razorpay_order_response(
+            payment,
+            razorpay_order_id=razorpay_order["id"],
+            amount_in_paise=razorpay_order["amount"],
+            currency=razorpay_order["currency"],
+            resumed=False,
+        )
     except Exception:
         db.rollback()
         raise
@@ -1268,7 +1586,42 @@ def list_marketplace_order_payments(
 ) -> list[Payment]:
     order = (
         db.query(Order)
-        .filter(Order.id == order_id, Order.customer_id == customer_id)
+        .filter(
+            Order.id == order_id,
+            Order.customer_id == customer_id,
+            Order.business_id.is_(None),
+        )
+        .first()
+    )
+    if not order:
+        raise ValueError("Order not found")
+
+    return (
+        db.execute(
+            select(Payment)
+            .where(Payment.order_id == order.id)
+            .order_by(Payment.created_at.desc(), Payment.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def lookup_guest_marketplace_order_payments(
+    db: Session,
+    *,
+    order_number: str,
+    customer_email: str,
+) -> list[Payment]:
+    """Read-only guest payment lookup enforcing Order.customer_id IS NULL and business_id IS NULL."""
+    order = (
+        db.query(Order)
+        .filter(
+            Order.order_number == order_number.strip().upper(),
+            Order.customer_email == customer_email.strip().lower(),
+            Order.business_id.is_(None),
+            Order.customer_id.is_(None),
+        )
         .first()
     )
     if not order:

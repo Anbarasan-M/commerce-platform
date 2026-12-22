@@ -9,6 +9,10 @@ class CartCreate(BaseModel):
     pass
 
 
+class CartMergeRequest(BaseModel):
+    guest_session_id: UUID
+
+
 class CartItemCreate(BaseModel):
 
     variant_id: UUID
@@ -33,9 +37,21 @@ class CartItemResponse(BaseModel):
     variant_id: UUID
     business_id: UUID | None = None
     store_id: UUID | None = None
+    product_id: UUID | None = None
+    product_name: str | None = None
+    variant_name: str | None = None
+    sku: str | None = None
+    business_name: str | None = None
+    business_slug: str | None = None
+    store_name: str | None = None
     quantity: int
     unit_price: Decimal
     line_total: Decimal
+    available_quantity: int | None = None
+    is_available: bool = True
+    unavailable_reason: str | None = None
+    price_changed: bool = False
+    current_unit_price: Decimal | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -62,3 +78,16 @@ class CartResponse(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class CartMergeWarning(BaseModel):
+    variant_id: UUID
+    reason: str
+    requested_quantity: int
+    applied_quantity: int = 0
+
+
+class CartMergeResponse(CartResponse):
+    merged_items: int = 0
+    price_refreshed_items: int = 0
+    skipped_items: list[CartMergeWarning] = []

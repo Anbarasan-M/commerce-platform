@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.schemas.pagination import PaginatedResponse
 
@@ -32,6 +32,10 @@ class AdminCancellationRefundRequest(BaseModel):
     include_shipping: bool = True
     reason: str | None = Field(default=None, max_length=400)
     speed_requested: Literal["normal", "optimum"] = "normal"
+
+
+class GuestRefundLookupRequest(BaseModel):
+    customer_email: EmailStr
 
 
 class RefundResponse(BaseModel):

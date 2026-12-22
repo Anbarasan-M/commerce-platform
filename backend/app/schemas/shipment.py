@@ -88,5 +88,9 @@ class ShipmentStatusUpdate(BaseModel):
     location: str | None = None
 
 
+class ShipmentCancelRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
 class ShipmentListResponse(PaginatedResponse[ShipmentResponse]):
     pass

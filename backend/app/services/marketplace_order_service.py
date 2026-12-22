@@ -1,17 +1,21 @@
 from datetime import datetime, timezone
 from decimal import Decimal
+import hashlib
+import json
 import logging
 from math import ceil
 import uuid
 from uuid import UUID
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.metrics import checkout_failures_total, orders_created_total
 from app.models.business import Business
 from app.models.cart import Cart
 from app.models.cart_item import CartItem
+from app.models.checkout_idempotency import CheckoutIdempotencyKey
 from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.order_item import OrderItem
@@ -19,7 +23,85 @@ from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.refund import Refund
 from app.models.seller_order import SellerOrder
+from app.models.shipment import Shipment
 from app.models.store import Store
+
+
+class CheckoutIdempotencyConflictError(ValueError):
+    """Raised when an idempotency key is reused with a materially different checkout request."""
+
+
+def normalize_checkout_idempotency_key(raw_key: str | None) -> str | None:
+    if raw_key is None:
+        return None
+    cleaned = raw_key.strip()
+    if not cleaned:
+        raise ValueError("Idempotency-Key cannot be blank")
+    if len(cleaned) > 128:
+        raise ValueError("Idempotency-Key cannot exceed 128 characters")
+    return cleaned
+
+
+def compute_checkout_request_hash(
+    *,
+    cart_id: UUID | None = None,
+    customer_name: str,
+    customer_email: str,
+    customer_phone: str,
+    shipping_address: dict,
+) -> str:
+    payload = {
+        "cart_id": str(cart_id) if cart_id is not None else None,
+        "customer_name": customer_name.strip(),
+        "customer_email": str(customer_email).strip().lower(),
+        "customer_phone": customer_phone.strip(),
+        "shipping_address": shipping_address,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_checkout_scope_key(
+    *,
+    customer_id: UUID | None,
+    customer_email: str,
+) -> str:
+    if customer_id is not None:
+        return f"customer:{customer_id}"
+    return f"guest:{str(customer_email).strip().lower()}"
+
+
+def lookup_checkout_idempotency_result(
+    db: Session,
+    *,
+    scope_key: str,
+    idempotency_key: str,
+    request_hash: str,
+) -> dict | None:
+    """Return existing serialized order if (scope_key, idempotency_key) matches request_hash."""
+    record = db.execute(
+        select(CheckoutIdempotencyKey).where(
+            CheckoutIdempotencyKey.scope_key == scope_key,
+            CheckoutIdempotencyKey.idempotency_key == idempotency_key,
+        )
+    ).scalar_one_or_none()
+    if record is None:
+        return None
+    if record.request_hash != request_hash:
+        raise CheckoutIdempotencyConflictError(
+            "Idempotency-Key was already used with a different checkout payload"
+        )
+    order = db.execute(
+        select(Order).where(
+            Order.id == record.order_id,
+            Order.business_id.is_(None),
+        )
+    ).scalar_one_or_none()
+    if order is None:
+        raise CheckoutIdempotencyConflictError(
+            "Idempotency-Key references an unavailable order"
+        )
+    return serialize_marketplace_order(db, order)
 from app.services.inventory_reservation_service import (
     create_reservation_for_order_item,
     default_reservation_expiry,
@@ -87,7 +169,11 @@ def recalculate_marketplace_order_status(
     return order.status
 
 
-def _serialize_seller_order(so: SellerOrder, items: list[OrderItem]) -> dict:
+def _serialize_seller_order(
+    so: SellerOrder,
+    items: list[OrderItem],
+    shipments: list[Shipment] | None = None,
+) -> dict:
     return {
         "id": so.id,
         "marketplace_order_id": so.marketplace_order_id,
@@ -102,6 +188,7 @@ def _serialize_seller_order(so: SellerOrder, items: list[OrderItem]) -> dict:
         "status": so.status,
         "refund_status": so.refund_status,
         "items": items,
+        "shipments": shipments if shipments is not None else [],
         "created_at": so.created_at,
         "updated_at": so.updated_at,
     }
@@ -140,6 +227,20 @@ def serialize_marketplace_order(db: Session, order: Order) -> dict:
     for item in items:
         items_by_so.setdefault(item.seller_order_id, []).append(item)
 
+    shipments = (
+        db.execute(
+            select(Shipment)
+            .where(Shipment.order_id == order.id)
+            .options(selectinload(Shipment.items))
+            .order_by(Shipment.created_at.asc(), Shipment.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    shipments_by_so: dict[UUID | None, list[Shipment]] = {}
+    for shp in shipments:
+        shipments_by_so.setdefault(shp.seller_order_id, []).append(shp)
+
     return {
         "id": order.id,
         "order_number": order.order_number,
@@ -157,7 +258,11 @@ def serialize_marketplace_order(db: Session, order: Order) -> dict:
         "payment_status": order.payment_status,
         "refund_status": order.refund_status,
         "seller_orders": [
-            _serialize_seller_order(so, items_by_so.get(so.id, []))
+            _serialize_seller_order(
+                so,
+                items_by_so.get(so.id, []),
+                shipments_by_so.get(so.id, []),
+            )
             for so in seller_orders
         ],
         "created_at": order.created_at,
@@ -174,6 +279,9 @@ def checkout_marketplace_cart(
     customer_phone: str,
     shipping_address: dict,
     reservation_expires_at: datetime | None = None,
+    idempotency_key: str | None = None,
+    scope_key: str | None = None,
+    request_hash: str | None = None,
 ) -> dict:
     """
     Atomically convert a multi-seller marketplace cart into 1 parent Order,
@@ -181,12 +289,54 @@ def checkout_marketplace_cart(
 
     Canonical lock order: Cart -> Inventory (variant_id ASC).
     """
+    clean_idem_key = normalize_checkout_idempotency_key(idempotency_key)
+    eff_scope_key = None
+    eff_req_hash = None
+    if clean_idem_key is not None:
+        eff_scope_key = scope_key or build_checkout_scope_key(
+            customer_id=cart.customer_id,
+            customer_email=customer_email,
+        )
+        eff_req_hash = request_hash or compute_checkout_request_hash(
+            cart_id=cart.id,
+            customer_name=customer_name,
+            customer_email=customer_email,
+            customer_phone=customer_phone,
+            shipping_address=shipping_address,
+        )
+
     try:
+        if clean_idem_key is not None and eff_scope_key is not None and eff_req_hash is not None:
+            existing_idem = lookup_checkout_idempotency_result(
+                db,
+                scope_key=eff_scope_key,
+                idempotency_key=clean_idem_key,
+                request_hash=eff_req_hash,
+            )
+            if existing_idem is not None:
+                return existing_idem
+
         locked_cart = db.execute(
-            select(Cart).where(Cart.id == cart.id).with_for_update()
+            select(Cart)
+            .where(Cart.id == cart.id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
         ).scalar_one_or_none()
         if not locked_cart:
             raise ValueError("Cart not found")
+
+        # Re-check idempotency AFTER acquiring the Cart row lock so a concurrent winner
+        # with the same (scope_key, idempotency_key) returns cleanly instead of raising.
+        if clean_idem_key is not None and eff_scope_key is not None and eff_req_hash is not None:
+            existing_idem = lookup_checkout_idempotency_result(
+                db,
+                scope_key=eff_scope_key,
+                idempotency_key=clean_idem_key,
+                request_hash=eff_req_hash,
+            )
+            if existing_idem is not None:
+                return existing_idem
+
         if locked_cart.status != "active":
             raise ValueError("Cart is no longer active")
 
@@ -365,12 +515,34 @@ def checkout_marketplace_cart(
                     expires_at=res_expiry,
                 )
 
+        if clean_idem_key is not None and eff_scope_key is not None and eff_req_hash is not None:
+            db.add(
+                CheckoutIdempotencyKey(
+                    scope_key=eff_scope_key,
+                    idempotency_key=clean_idem_key,
+                    request_hash=eff_req_hash,
+                    order_id=order.id,
+                )
+            )
+
         locked_cart.status = "converted"
         db.commit()
         db.refresh(order)
         orders_created_total.inc()
 
         return serialize_marketplace_order(db, order)
+    except IntegrityError:
+        db.rollback()
+        if clean_idem_key is not None and eff_scope_key is not None and eff_req_hash is not None:
+            existing_idem = lookup_checkout_idempotency_result(
+                db,
+                scope_key=eff_scope_key,
+                idempotency_key=clean_idem_key,
+                request_hash=eff_req_hash,
+            )
+            if existing_idem is not None:
+                return existing_idem
+        raise ValueError("This cart has already been checked out")
     except Exception:
         checkout_failures_total.inc()
         db.rollback()

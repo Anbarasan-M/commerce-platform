@@ -113,6 +113,31 @@ class OrderListResponse(PaginatedResponse[OrderResponse]):
     pass
 
 
+class CustomerShipmentItemSummary(BaseModel):
+    id: UUID
+    order_item_id: UUID
+    quantity: int
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CustomerShipmentSummary(BaseModel):
+    """Customer-safe shipment projection without seller-private metadata."""
+
+    id: UUID
+    shipment_number: str
+    status: str
+    carrier: str | None = None
+    shipping_method: str | None = None
+    tracking_number: str | None = None
+    estimated_delivery_at: datetime | None = None
+    shipped_at: datetime | None = None
+    delivered_at: datetime | None = None
+    items: list[CustomerShipmentItemSummary] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class SellerOrderResponse(BaseModel):
     id: UUID
     marketplace_order_id: UUID
@@ -127,6 +152,7 @@ class SellerOrderResponse(BaseModel):
     status: str
     refund_status: str = "none"
     items: list[OrderItemResponse] = []
+    shipments: list[CustomerShipmentSummary] = []
     created_at: datetime
     updated_at: datetime
 

@@ -4,6 +4,7 @@ from decimal import Decimal
 from uuid import UUID
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.business import Business
@@ -324,35 +325,118 @@ def get_cart_details(
     db: Session,
     cart: Cart
 ):
-
+    """Return deterministically ordered cart items with batch-loaded seller/product/availability metadata (no N+1)."""
     items = (
         db.query(CartItem)
-        .filter(
-            CartItem.cart_id == cart.id
-        )
+        .filter(CartItem.cart_id == cart.id)
+        .order_by(CartItem.created_at.asc(), CartItem.id.asc())
         .all()
     )
 
-    response_items = []
+    variant_ids = [item.variant_id for item in items]
+    meta_by_variant: dict[UUID, tuple[ProductVariant, Product, Store, Business]] = {}
+    inv_by_variant: dict[UUID, Inventory] = {}
+    if variant_ids:
+        rows = (
+            db.query(ProductVariant, Product, Store, Business)
+            .join(Product, Product.id == ProductVariant.product_id)
+            .join(Store, Store.id == Product.store_id)
+            .join(Business, Business.id == Product.business_id)
+            .filter(ProductVariant.id.in_(variant_ids))
+            .all()
+        )
+        meta_by_variant = {v.id: (v, p, s, b) for v, p, s, b in rows}
 
+        invs = (
+            db.query(Inventory)
+            .filter(Inventory.variant_id.in_(variant_ids))
+            .all()
+        )
+        inv_by_variant = {inv.variant_id: inv for inv in invs}
+
+    response_items = []
     subtotal = Decimal("0.00")
 
     for item in items:
+        line_total = item.unit_price * item.quantity
+        subtotal += line_total
 
-        line_total = (
-            item.unit_price * item.quantity
+        meta = meta_by_variant.get(item.variant_id)
+        inv = inv_by_variant.get(item.variant_id)
+        avail_qty = (
+            max(0, inv.quantity_on_hand - inv.reserved_quantity)
+            if inv is not None
+            else 0
         )
 
-        subtotal += line_total
+        is_available = True
+        unavailable_reason = None
+        price_changed = False
+        current_unit_price = item.unit_price
+        product_id = None
+        product_name = None
+        variant_name = None
+        sku = None
+        business_name = None
+        business_slug = None
+        store_name = None
+
+        if meta is None:
+            is_available = False
+            unavailable_reason = "Product variant no longer exists"
+        else:
+            variant, product, store, business = meta
+            product_id = product.id
+            product_name = product.name
+            variant_name = variant.name
+            sku = variant.sku
+            business_name = business.name
+            business_slug = business.slug
+            store_name = store.name
+            current_unit_price = variant.price
+            price_changed = variant.price != item.unit_price
+
+            if business.status != "active" or business.approval_status != "approved":
+                is_available = False
+                unavailable_reason = "Seller is no longer active or approved"
+            elif store.status != "active":
+                is_available = False
+                unavailable_reason = "Store is inactive"
+            elif product.status != "active":
+                is_available = False
+                unavailable_reason = "Product is no longer available"
+            elif variant.status != "active":
+                is_available = False
+                unavailable_reason = "Variant is no longer available"
+            elif business.currency.upper() != cart.currency.upper():
+                is_available = False
+                unavailable_reason = f"Currency mismatch: expected {cart.currency}"
+            elif avail_qty < item.quantity:
+                is_available = False
+                unavailable_reason = (
+                    f"Insufficient stock (available: {avail_qty}, requested: {item.quantity})"
+                )
 
         response_items.append({
             "id": item.id,
             "variant_id": item.variant_id,
             "business_id": item.business_id,
             "store_id": item.store_id,
+            "product_id": product_id,
+            "product_name": product_name,
+            "variant_name": variant_name,
+            "sku": sku,
+            "business_name": business_name,
+            "business_slug": business_slug,
+            "store_name": store_name,
             "quantity": item.quantity,
             "unit_price": item.unit_price,
-            "line_total": line_total
+            "line_total": line_total,
+            "available_quantity": avail_qty,
+            "is_available": is_available,
+            "unavailable_reason": unavailable_reason,
+            "price_changed": price_changed,
+            "current_unit_price": current_unit_price,
         })
 
     return {
@@ -466,35 +550,44 @@ def add_marketplace_cart_item(
     variant_id: UUID,
     quantity: int,
 ) -> dict:
-    """Add an approved seller's variant to a multi-seller marketplace cart."""
+    """Add an approved seller's variant to a multi-seller marketplace cart, refreshing price authoritatively."""
     try:
+        locked_cart = db.execute(
+            select(Cart).where(Cart.id == cart.id).with_for_update()
+        ).scalar_one_or_none()
+        if locked_cart is None or locked_cart.status != "active":
+            raise ValueError("Active cart not found")
+
         variant, product, store, business = get_available_marketplace_variant(
             db, variant_id
         )
-        if business.currency.upper() != cart.currency.upper():
+        if business.currency.upper() != locked_cart.currency.upper():
             raise ValueError(
-                f"Currency mismatch: cart uses {cart.currency}, seller uses {business.currency}"
+                f"Currency mismatch: cart uses {locked_cart.currency}, seller uses {business.currency}"
             )
 
         available_quantity = get_available_quantity(db, variant_id)
         existing_item = (
             db.query(CartItem)
             .filter(
-                CartItem.cart_id == cart.id,
+                CartItem.cart_id == locked_cart.id,
                 CartItem.variant_id == variant_id,
             )
             .first()
         )
         new_quantity = quantity + (existing_item.quantity if existing_item else 0)
+        if new_quantity > 1000:
+            raise ValueError("Quantity cannot exceed 1000")
         if new_quantity > available_quantity:
             raise ValueError("Insufficient available stock")
 
         if existing_item:
             existing_item.quantity = new_quantity
+            existing_item.unit_price = variant.price
         else:
             db.add(
                 CartItem(
-                    cart_id=cart.id,
+                    cart_id=locked_cart.id,
                     variant_id=variant_id,
                     business_id=product.business_id,
                     store_id=product.store_id,
@@ -503,7 +596,349 @@ def add_marketplace_cart_item(
                 )
             )
         db.commit()
-        return get_cart_details(db, cart)
+        db.refresh(locked_cart)
+        return get_cart_details(db, locked_cart)
+    except Exception:
+        db.rollback()
+        raise
+
+
+def update_marketplace_cart_item(
+    db: Session,
+    cart: Cart,
+    item_id: UUID,
+    quantity: int,
+) -> dict:
+    """Update quantity on a marketplace cart item while revalidating availability and refreshing price."""
+    if quantity < 1 or quantity > 1000:
+        raise ValueError("Quantity must be between 1 and 1000")
+    try:
+        locked_cart = db.execute(
+            select(Cart).where(Cart.id == cart.id).with_for_update()
+        ).scalar_one_or_none()
+        if locked_cart is None or locked_cart.status != "active":
+            raise ValueError("Active cart not found")
+
+        item = (
+            db.query(CartItem)
+            .filter(
+                CartItem.id == item_id,
+                CartItem.cart_id == locked_cart.id,
+            )
+            .first()
+        )
+        if not item:
+            raise ValueError("Cart item not found")
+
+        variant, product, store, business = get_available_marketplace_variant(
+            db, item.variant_id
+        )
+        if business.currency.upper() != locked_cart.currency.upper():
+            raise ValueError(
+                f"Currency mismatch: cart uses {locked_cart.currency}, seller uses {business.currency}"
+            )
+
+        available_quantity = get_available_quantity(db, item.variant_id)
+        if quantity > available_quantity:
+            raise ValueError("Insufficient available stock")
+
+        item.quantity = quantity
+        item.unit_price = variant.price
+        item.business_id = product.business_id
+        item.store_id = product.store_id
+        db.commit()
+        db.refresh(locked_cart)
+        return get_cart_details(db, locked_cart)
+    except Exception:
+        db.rollback()
+        raise
+
+
+def get_latest_customer_marketplace_cart(
+    db: Session,
+    *,
+    customer_id: UUID,
+) -> Cart:
+    """Return the authenticated customer's latest active unexpired marketplace cart."""
+    now = datetime.now(timezone.utc)
+    carts = (
+        db.query(Cart)
+        .filter(
+            Cart.business_id.is_(None),
+            Cart.store_id.is_(None),
+            Cart.customer_id == customer_id,
+            Cart.status == "active",
+        )
+        .order_by(Cart.updated_at.desc(), Cart.id.desc())
+        .all()
+    )
+    for cart in carts:
+        expires_at = (
+            cart.expires_at.replace(tzinfo=timezone.utc)
+            if cart.expires_at.tzinfo is None
+            else cart.expires_at
+        )
+        if expires_at <= now:
+            cart.status = "expired"
+            continue
+        db.commit()
+        return cart
+    db.commit()
+    raise ValueError("Active cart not found")
+
+
+def merge_guest_cart_into_customer_cart(
+    db: Session,
+    *,
+    guest_session_id: UUID,
+    customer_id: UUID,
+) -> dict:
+    """
+    Safely and idempotently merge an anonymous guest marketplace cart into the
+    authenticated customer's active marketplace cart.
+
+    Locks both Cart rows in deterministic Cart.id ASC order to prevent deadlocks.
+    Validates seller/store/product/variant availability, currency compatibility,
+    and stock, refreshing prices authoritatively from ProductVariant records.
+    """
+    try:
+        guest_hint = (
+            db.query(Cart.id, Cart.customer_id, Cart.status)
+            .filter(
+                Cart.business_id.is_(None),
+                Cart.store_id.is_(None),
+                Cart.session_id == guest_session_id,
+            )
+            .first()
+        )
+        if guest_hint is None:
+            raise ValueError("Guest cart not found")
+
+        if guest_hint.customer_id is not None and guest_hint.customer_id != customer_id:
+            raise PermissionError("Cart belongs to another customer")
+
+        customer_hint = (
+            db.query(Cart.id)
+            .filter(
+                Cart.business_id.is_(None),
+                Cart.store_id.is_(None),
+                Cart.customer_id == customer_id,
+                Cart.status == "active",
+                Cart.id != guest_hint.id,
+            )
+            .order_by(Cart.updated_at.desc(), Cart.id.desc())
+            .first()
+        )
+
+        lock_ids = sorted(
+            {cid for cid in (guest_hint.id, customer_hint.id if customer_hint else None) if cid is not None}
+        )
+        locked_carts = {
+            c.id: c
+            for c in db.execute(
+                select(Cart)
+                .where(Cart.id.in_(lock_ids))
+                .order_by(Cart.id.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        }
+
+        guest_cart = locked_carts.get(guest_hint.id)
+        if guest_cart is None:
+            raise ValueError("Guest cart not found")
+        if guest_cart.customer_id is not None and guest_cart.customer_id != customer_id:
+            raise PermissionError("Cart belongs to another customer")
+
+        target_cart = locked_carts.get(customer_hint.id) if customer_hint else None
+        now = datetime.now(timezone.utc)
+
+        # Idempotent repeated merge: guest cart already merged into this customer's cart
+        if guest_cart.status == "merged" and guest_cart.customer_id == customer_id:
+            if target_cart is not None:
+                details = get_cart_details(db, target_cart)
+                return {**details, "merged_items": 0, "price_refreshed_items": 0, "skipped_items": []}
+            # No separate active cart exists; return customer's latest active cart if any
+            raise ValueError("Active cart not found")
+
+        if guest_cart.status != "active":
+            raise ValueError("Guest cart is no longer active")
+
+        guest_exp = (
+            guest_cart.expires_at.replace(tzinfo=timezone.utc)
+            if guest_cart.expires_at.tzinfo is None
+            else guest_cart.expires_at
+        )
+        if guest_exp <= now:
+            guest_cart.status = "expired"
+            db.commit()
+            raise ValueError("Guest cart has expired")
+
+        # If guest cart already belongs to this customer and there is no other active cart, idempotent no-op
+        if guest_cart.customer_id == customer_id and target_cart is None:
+            details = get_cart_details(db, guest_cart)
+            return {**details, "merged_items": 0, "price_refreshed_items": 0, "skipped_items": []}
+
+        # If customer has no existing active cart, claim the guest cart and refresh prices safely
+        if target_cart is None:
+            guest_cart.customer_id = customer_id
+            items = (
+                db.query(CartItem)
+                .filter(CartItem.cart_id == guest_cart.id)
+                .order_by(CartItem.variant_id.asc())
+                .all()
+            )
+            price_refreshed = 0
+            for item in items:
+                row = (
+                    db.query(ProductVariant, Product, Store, Business)
+                    .join(Product, Product.id == ProductVariant.product_id)
+                    .join(Store, Store.id == Product.store_id)
+                    .join(Business, Business.id == Product.business_id)
+                    .filter(
+                        ProductVariant.id == item.variant_id,
+                        ProductVariant.status == "active",
+                        Product.status == "active",
+                        Store.status == "active",
+                        Business.status == "active",
+                        Business.approval_status == "approved",
+                    )
+                    .first()
+                )
+                if row is not None:
+                    variant, product, _, _ = row
+                    if item.unit_price != variant.price:
+                        item.unit_price = variant.price
+                        price_refreshed += 1
+                    item.business_id = product.business_id
+                    item.store_id = product.store_id
+            db.commit()
+            db.refresh(guest_cart)
+            details = get_cart_details(db, guest_cart)
+            return {
+                **details,
+                "merged_items": len(items),
+                "price_refreshed_items": price_refreshed,
+                "skipped_items": [],
+            }
+
+        # Both carts exist: validate currency compatibility
+        if guest_cart.currency.upper() != target_cart.currency.upper():
+            raise ValueError(
+                f"Currency mismatch: customer cart uses {target_cart.currency}, "
+                f"guest cart uses {guest_cart.currency}"
+            )
+
+        guest_items = (
+            db.query(CartItem)
+            .filter(CartItem.cart_id == guest_cart.id)
+            .order_by(CartItem.variant_id.asc())
+            .all()
+        )
+        target_items = {
+            ci.variant_id: ci
+            for ci in db.query(CartItem)
+            .filter(CartItem.cart_id == target_cart.id)
+            .all()
+        }
+
+        merged_count = 0
+        price_refreshed = 0
+        skipped: list[dict] = []
+
+        for g_item in guest_items:
+            row = (
+                db.query(ProductVariant, Product, Store, Business)
+                .join(Product, Product.id == ProductVariant.product_id)
+                .join(Store, Store.id == Product.store_id)
+                .join(Business, Business.id == Product.business_id)
+                .filter(
+                    ProductVariant.id == g_item.variant_id,
+                    ProductVariant.status == "active",
+                    Product.status == "active",
+                    Store.status == "active",
+                    Business.status == "active",
+                    Business.approval_status == "approved",
+                )
+                .first()
+            )
+            if row is None:
+                skipped.append({
+                    "variant_id": g_item.variant_id,
+                    "reason": "Product variant or seller is no longer available",
+                    "requested_quantity": g_item.quantity,
+                    "applied_quantity": 0,
+                })
+                continue
+            variant, product, _, business = row
+            if business.currency.upper() != target_cart.currency.upper():
+                skipped.append({
+                    "variant_id": g_item.variant_id,
+                    "reason": f"Currency mismatch: expected {target_cart.currency}",
+                    "requested_quantity": g_item.quantity,
+                    "applied_quantity": 0,
+                })
+                continue
+
+            avail_qty = get_available_quantity(db, g_item.variant_id)
+            existing = target_items.get(g_item.variant_id)
+            existing_qty = existing.quantity if existing is not None else 0
+            desired_qty = existing_qty + g_item.quantity
+            capped_qty = min(desired_qty, avail_qty, 1000)
+
+            if capped_qty <= existing_qty:
+                skipped.append({
+                    "variant_id": g_item.variant_id,
+                    "reason": "Insufficient available stock to merge additional units",
+                    "requested_quantity": g_item.quantity,
+                    "applied_quantity": 0,
+                })
+                continue
+
+            applied = capped_qty - existing_qty
+            if applied < g_item.quantity:
+                skipped.append({
+                    "variant_id": g_item.variant_id,
+                    "reason": "Partially merged due to available stock or quantity limit",
+                    "requested_quantity": g_item.quantity,
+                    "applied_quantity": applied,
+                })
+
+            if existing is not None:
+                if existing.unit_price != variant.price:
+                    price_refreshed += 1
+                existing.quantity = capped_qty
+                existing.unit_price = variant.price
+                existing.business_id = product.business_id
+                existing.store_id = product.store_id
+            else:
+                if g_item.unit_price != variant.price:
+                    price_refreshed += 1
+                new_item = CartItem(
+                    cart_id=target_cart.id,
+                    variant_id=g_item.variant_id,
+                    business_id=product.business_id,
+                    store_id=product.store_id,
+                    quantity=applied,
+                    unit_price=variant.price,
+                )
+                db.add(new_item)
+                target_items[g_item.variant_id] = new_item
+            merged_count += 1
+
+        guest_cart.customer_id = customer_id
+        guest_cart.status = "merged"
+        db.commit()
+        db.refresh(target_cart)
+        details = get_cart_details(db, target_cart)
+        return {
+            **details,
+            "merged_items": merged_count,
+            "price_refreshed_items": price_refreshed,
+            "skipped_items": skipped,
+        }
     except Exception:
         db.rollback()
         raise

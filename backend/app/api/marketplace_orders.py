@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_optional_current_user, require_platform_role
@@ -17,11 +17,16 @@ from app.schemas.order import (
 )
 from app.services.marketplace_customer_service import get_or_create_marketplace_customer
 from app.services.marketplace_order_service import (
+    CheckoutIdempotencyConflictError,
+    build_checkout_scope_key,
     cancel_customer_unpaid_order,
     checkout_marketplace_cart,
+    compute_checkout_request_hash,
     get_customer_order_by_id,
     list_customer_orders,
+    lookup_checkout_idempotency_result,
     lookup_guest_order,
+    normalize_checkout_idempotency_key,
 )
 
 router = APIRouter(
@@ -37,14 +42,81 @@ router = APIRouter(
 )
 def marketplace_checkout(
     payload: CheckoutRequest,
-    cart: Cart = Depends(get_current_marketplace_cart),
+    response: Response,
+    session_id: UUID = Header(alias="X-Cart-Session"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
-    """Checkout a multi-seller marketplace cart (guest or authenticated customer)."""
-    if current_user is not None and cart.customer_id is None:
+    """Checkout a multi-seller marketplace cart (guest or authenticated customer) with optional Idempotency-Key."""
+    customer_id = None
+    if current_user is not None:
         customer = get_or_create_marketplace_customer(db, current_user)
-        cart.customer_id = customer.id
+        customer_id = customer.id
+
+    try:
+        clean_idem_key = normalize_checkout_idempotency_key(idempotency_key)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+    shipping_dict = payload.shipping_address.model_dump()
+    scope_key = None
+    req_hash = None
+    if clean_idem_key is not None:
+        # Look up the cart id (even if already converted) so hash matches the original checkout request.
+        cart_row = (
+            db.query(Cart.id, Cart.customer_id)
+            .filter(
+                Cart.business_id.is_(None),
+                Cart.store_id.is_(None),
+                Cart.session_id == session_id,
+            )
+            .first()
+        )
+        if cart_row is not None:
+            if cart_row.customer_id is not None and customer_id is not None and cart_row.customer_id != customer_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cart belongs to another customer",
+                )
+            scope_key = build_checkout_scope_key(
+                customer_id=customer_id if customer_id is not None else cart_row.customer_id,
+                customer_email=str(payload.customer_email),
+            )
+            req_hash = compute_checkout_request_hash(
+                cart_id=cart_row.id,
+                customer_name=payload.customer_name,
+                customer_email=str(payload.customer_email),
+                customer_phone=payload.customer_phone,
+                shipping_address=shipping_dict,
+            )
+            try:
+                existing = lookup_checkout_idempotency_result(
+                    db,
+                    scope_key=scope_key,
+                    idempotency_key=clean_idem_key,
+                    request_hash=req_hash,
+                )
+                if existing is not None:
+                    response.status_code = status.HTTP_200_OK
+                    return existing
+            except CheckoutIdempotencyConflictError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                )
+
+    cart = get_current_marketplace_cart(
+        session_id=session_id,
+        current_user=current_user,
+        db=db,
+    )
+
+    if customer_id is not None and cart.customer_id is None:
+        cart.customer_id = customer_id
         db.commit()
         db.refresh(cart)
 
@@ -55,7 +127,15 @@ def marketplace_checkout(
             customer_name=payload.customer_name,
             customer_email=str(payload.customer_email),
             customer_phone=payload.customer_phone,
-            shipping_address=payload.shipping_address.model_dump(),
+            shipping_address=shipping_dict,
+            idempotency_key=clean_idem_key,
+            scope_key=scope_key,
+            request_hash=req_hash,
+        )
+    except CheckoutIdempotencyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
         )
     except ValueError as exc:
         raise HTTPException(

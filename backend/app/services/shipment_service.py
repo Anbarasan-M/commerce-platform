@@ -34,6 +34,10 @@ SHIPMENT_SORT_COLUMNS = {
 }
 
 
+class ShipmentStateConflictError(ValueError):
+    """Raised when a shipment cannot be cancelled or transitioned in its current state."""
+
+
 
 SHIPMENT_STATUS_TRANSITIONS = {
     "pending": {"ready_to_ship", "cancelled"},
@@ -512,6 +516,30 @@ def get_order_shipments(
     business_id: uuid.UUID,
     order_id: uuid.UUID,
 ):
+    # Support both marketplace orders (parent Order.id or child SellerOrder.id) and legacy single-business orders.
+    so = db.execute(
+        select(SellerOrder).where(
+            SellerOrder.business_id == business_id,
+            (SellerOrder.id == order_id)
+            | (SellerOrder.marketplace_order_id == order_id),
+        )
+    ).scalar_one_or_none()
+
+    if so is not None:
+        return (
+            db.execute(
+                select(Shipment)
+                .where(
+                    Shipment.seller_order_id == so.id,
+                    Shipment.business_id == business_id,
+                )
+                .options(selectinload(Shipment.items))
+                .order_by(Shipment.created_at.desc(), Shipment.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+
     order = db.execute(
         select(Order).where(
             Order.id == order_id,
@@ -531,7 +559,7 @@ def get_order_shipments(
         .options(
             selectinload(Shipment.items)
         )
-        .order_by(Shipment.created_at.desc())
+        .order_by(Shipment.created_at.desc(), Shipment.id.desc())
     ).scalars().all()
 
     return shipments
@@ -595,25 +623,73 @@ def cancel_shipment(
     shipment_id: uuid.UUID,
     reason: str,
 ):
+    """
+    Idempotently cancel an unshipped shipment owned by the seller.
+
+    Canonical lock order: Order -> SellerOrder -> Shipment.
+    Rejects cancellation after dispatch/consumption so inventory is never silently restored.
+    """
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 3:
+        raise ValueError("Cancellation reason must be at least 3 characters")
+
     try:
-        # Lock shipment.
+        hint = db.execute(
+            select(
+                Shipment.id,
+                Shipment.order_id,
+                Shipment.seller_order_id,
+            ).where(
+                Shipment.id == shipment_id,
+                Shipment.business_id == business_id,
+            )
+        ).one_or_none()
+        if hint is None:
+            raise ValueError("Shipment not found")
+
+        db.execute(
+            select(Order)
+            .where(Order.id == hint.order_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+
+        if hint.seller_order_id is not None:
+            db.execute(
+                select(SellerOrder)
+                .where(
+                    SellerOrder.id == hint.seller_order_id,
+                    SellerOrder.business_id == business_id,
+                )
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            ).scalar_one_or_none()
+
         shipment = db.execute(
             select(Shipment)
             .where(
                 Shipment.id == shipment_id,
                 Shipment.business_id == business_id,
             )
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalar_one_or_none()
-
         if not shipment:
             raise ValueError("Shipment not found")
 
+        # Repeated cancellation is safe and idempotent.
+        if shipment.status == "cancelled":
+            return shipment
+
+        if shipment.inventory_consumed:
+            raise ShipmentStateConflictError(
+                "Cannot cancel a shipment whose inventory has already been consumed"
+            )
+
         # Only unshipped shipments can be cancelled.
         if shipment.status not in {"pending", "ready_to_ship"}:
-            raise ValueError(
-                "Only pending or ready-to-ship shipments "
-                "can be cancelled"
+            raise ShipmentStateConflictError(
+                "Only pending or ready-to-ship shipments can be cancelled"
             )
 
         shipment.status = "cancelled"
@@ -623,7 +699,7 @@ def cancel_shipment(
             ShipmentTrackingEvent(
                 shipment_id=shipment.id,
                 status="cancelled",
-                description=reason,
+                description=clean_reason,
             )
         )
 
