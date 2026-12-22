@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +41,23 @@ class Settings(BaseSettings):
     HEALTH_WEBHOOK_STALE_SECONDS: int = 300
     HEALTH_WORKER_HEARTBEAT_TTL_SECONDS: int = 120
     HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS: int = 900
+    HEALTH_RESERVATION_EXPIRY_STALE_SECONDS: int = 300
+    HEALTH_SETTLEMENT_AUDIT_STALE_SECONDS: int = 300
+    HEALTH_JOB_PRUNE_STALE_SECONDS: int = 7200
+
+    WEBHOOK_WORKER_POLL_INTERVAL_SECONDS: float = 5.0
+    WEBHOOK_WORKER_BATCH_SIZE: int = 20
+
+    RECONCILIATION_INTERVAL_SECONDS: float = 300.0
+    RECONCILIATION_RUN_IMMEDIATELY: bool = True
+
+    RESERVATION_EXPIRY_INTERVAL_SECONDS: float = 60.0
+    RESERVATION_EXPIRY_BATCH_SIZE: int = 50
+
+    SETTLEMENT_AUDIT_POLL_INTERVAL_SECONDS: float = 5.0
+    SETTLEMENT_AUDIT_BATCH_SIZE: int = 50
+
+    JOB_RUN_PRUNE_INTERVAL_SECONDS: float = 3600.0
 
     PAYMENT_CLOSURE_RECONCILIATION_WINDOW_HOURS: int = 48
     PAYMENT_CLOSURE_RECONCILIATION_MAX_ATTEMPTS: int = 8
@@ -59,5 +77,38 @@ class Settings(BaseSettings):
     JOB_RUN_LEASE_TTL_SECONDS: int = 600
 
     METRICS_ENABLED: bool = True
+
+    @field_validator(
+        "WEBHOOK_WORKER_POLL_INTERVAL_SECONDS",
+        "RECONCILIATION_INTERVAL_SECONDS",
+        "RESERVATION_EXPIRY_INTERVAL_SECONDS",
+        "SETTLEMENT_AUDIT_POLL_INTERVAL_SECONDS",
+        "JOB_RUN_PRUNE_INTERVAL_SECONDS",
+        "HEALTH_DB_TIMEOUT_SECONDS",
+    )
+    @classmethod
+    def validate_positive_float(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("Interval/timeout configuration must be positive")
+        return value
+
+    @field_validator(
+        "WEBHOOK_WORKER_BATCH_SIZE",
+        "RESERVATION_EXPIRY_BATCH_SIZE",
+        "SETTLEMENT_AUDIT_BATCH_SIZE",
+        "JOB_RUN_RETENTION_DAYS",
+        "JOB_RUN_LEASE_TTL_SECONDS",
+        "HEALTH_WEBHOOK_STALE_SECONDS",
+        "HEALTH_WORKER_HEARTBEAT_TTL_SECONDS",
+        "HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS",
+        "HEALTH_RESERVATION_EXPIRY_STALE_SECONDS",
+        "HEALTH_SETTLEMENT_AUDIT_STALE_SECONDS",
+        "HEALTH_JOB_PRUNE_STALE_SECONDS",
+    )
+    @classmethod
+    def validate_positive_int(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Batch size, retention, and threshold settings must be positive")
+        return value
 
 settings = Settings()

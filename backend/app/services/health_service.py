@@ -112,10 +112,10 @@ def check_database_health(
 
 
 def check_webhook_worker_health(db: Session) -> dict[str, Any]:
-    """Assess webhook worker health via heartbeat freshness and queue backlog."""
-    now = datetime.now(timezone.utc)
-    heartbeat = get_worker_heartbeat("webhook_worker")
+    """Assess webhook worker health authoritatively from DB job runs and queue backlog."""
+    from app.services.job_monitoring_service import get_worker_health_from_db
 
+    now = datetime.now(timezone.utc)
     try:
         expired_leases = db.execute(
             select(func.count(PaymentWebhookEvent.id)).where(
@@ -134,72 +134,70 @@ def check_webhook_worker_health(db: Session) -> dict[str, Any]:
         ).scalar_one()
     except Exception:
         logger.exception("Failed to inspect webhook worker queue health")
-        return {"status": "unhealthy", "reason": "queue_check_failed"}
+        return {"status": "degraded", "reason": "queue_check_failed"}
 
-    heartbeat_stale = False
-    last_hb_iso = None
-    if heartbeat is not None:
-        last_hb = heartbeat["last_heartbeat_at"]
-        last_hb_iso = last_hb.isoformat()
-        age = (now - last_hb).total_seconds()
-        if age > settings.HEALTH_WORKER_HEARTBEAT_TTL_SECONDS or not heartbeat["healthy"]:
-            heartbeat_stale = True
+    db_health = get_worker_health_from_db(
+        db,
+        "webhook_worker",
+        stale_after_seconds=settings.HEALTH_WORKER_HEARTBEAT_TTL_SECONDS,
+    )
+    status_val = db_health["status"]
+    reason = db_health.get("reason")
+    if expired_leases > 0 or overdue_pending > 0:
+        status_val = "degraded"
+        reason = "queue_backlog_stalled"
 
-    is_healthy = (expired_leases == 0) and (overdue_pending == 0) and (not heartbeat_stale)
     result: dict[str, Any] = {
-        "status": "healthy" if is_healthy else "unhealthy",
+        **db_health,
+        "status": status_val,
         "expired_leases": int(expired_leases),
         "overdue_pending": int(overdue_pending),
     }
-    if last_hb_iso is not None:
-        result["last_heartbeat_at"] = last_hb_iso
-    if heartbeat_stale:
-        result["reason"] = "stale_or_failed_heartbeat"
-    elif expired_leases > 0 or overdue_pending > 0:
-        result["reason"] = "queue_backlog_stalled"
+    if reason is not None:
+        result["reason"] = reason
     return result
 
 
 def check_reconciliation_worker_health(db: Session) -> dict[str, Any]:
-    """Assess reconciliation worker health via heartbeat freshness and run history."""
-    now = datetime.now(timezone.utc)
-    heartbeat = get_worker_heartbeat("reconciliation_worker")
+    """Assess reconciliation worker health authoritatively from DB job runs and logs."""
+    from app.services.job_monitoring_service import get_worker_health_from_db
 
-    last_log_at = None
     try:
         last_log_at = db.execute(
             select(func.max(ReconciliationLog.created_at))
         ).scalar_one()
     except Exception:
         logger.exception("Failed to inspect reconciliation log health")
-        return {"status": "unhealthy", "reason": "log_check_failed"}
+        return {"status": "degraded", "reason": "log_check_failed"}
 
-    heartbeat_stale = False
-    last_hb_iso = None
-    if heartbeat is not None:
-        last_hb = heartbeat["last_heartbeat_at"]
-        last_hb_iso = last_hb.isoformat()
-        age = (now - last_hb).total_seconds()
-        if (
-            age > settings.HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS
-            or not heartbeat["healthy"]
-        ):
-            heartbeat_stale = True
-
-    result: dict[str, Any] = {
-        "status": "unhealthy" if heartbeat_stale else "healthy",
-    }
-    if last_hb_iso is not None:
-        result["last_heartbeat_at"] = last_hb_iso
+    result = get_worker_health_from_db(
+        db,
+        "reconciliation_worker",
+        stale_after_seconds=settings.HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS,
+    )
     if last_log_at is not None:
         result["last_reconciliation_at"] = (
             last_log_at.isoformat()
             if hasattr(last_log_at, "isoformat")
             else str(last_log_at)
         )
-    if heartbeat_stale:
-        result["reason"] = "stale_or_failed_heartbeat"
     return result
+
+
+def check_scheduled_worker_health(
+    db: Session,
+    job_name: str,
+    *,
+    stale_after_seconds: int,
+) -> dict[str, Any]:
+    """Assess a background worker's health authoritatively from persistent WorkerJobRun rows."""
+    from app.services.job_monitoring_service import get_worker_health_from_db
+
+    return get_worker_health_from_db(
+        db,
+        job_name,
+        stale_after_seconds=stale_after_seconds,
+    )
 
 
 def get_liveness_status() -> dict[str, Any]:
@@ -231,7 +229,7 @@ def get_readiness_status(db: Session) -> tuple[int, dict[str, Any]]:
 
 
 def get_overall_health_status(db: Session) -> tuple[int, dict[str, Any]]:
-    """Overall platform health summary including database and background workers."""
+    """Overall platform health summary including database and DB-backed background workers."""
     db_health = check_database_health(db)
     if db_health["status"] != "healthy":
         return 503, {
@@ -241,21 +239,50 @@ def get_overall_health_status(db: Session) -> tuple[int, dict[str, Any]]:
                 "database": db_health,
                 "webhook_worker": {"status": "unknown"},
                 "reconciliation_worker": {"status": "unknown"},
+                "reservation_expiry_worker": {"status": "unknown"},
+                "settlement_audit_worker": {"status": "unknown"},
+                "job_run_maintenance_worker": {"status": "unknown"},
             },
         }
 
     webhook_health = check_webhook_worker_health(db)
     recon_health = check_reconciliation_worker_health(db)
-
-    all_healthy = (
-        webhook_health["status"] == "healthy" and recon_health["status"] == "healthy"
+    expiry_health = check_scheduled_worker_health(
+        db,
+        "reservation_expiry_worker",
+        stale_after_seconds=settings.HEALTH_RESERVATION_EXPIRY_STALE_SECONDS,
     )
+    audit_health = check_scheduled_worker_health(
+        db,
+        "settlement_audit_worker",
+        stale_after_seconds=settings.HEALTH_SETTLEMENT_AUDIT_STALE_SECONDS,
+    )
+    maintenance_health = check_scheduled_worker_health(
+        db,
+        "job_run_maintenance_worker",
+        stale_after_seconds=settings.HEALTH_JOB_PRUNE_STALE_SECONDS,
+    )
+
+    components = {
+        "database": db_health,
+        "webhook_worker": webhook_health,
+        "reconciliation_worker": recon_health,
+        "reservation_expiry_worker": expiry_health,
+        "settlement_audit_worker": audit_health,
+        "job_run_maintenance_worker": maintenance_health,
+    }
+    worker_statuses = [
+        c["status"] for name, c in components.items() if name != "database"
+    ]
+    if any(s in {"degraded", "unhealthy"} for s in worker_statuses):
+        overall = "degraded"
+    elif all(s in {"healthy", "running"} for s in worker_statuses):
+        overall = "healthy"
+    else:
+        overall = "degraded"
+
     return 200, {
-        "status": "healthy" if all_healthy else "degraded",
+        "status": overall,
         "timestamp": _utc_now_iso(),
-        "components": {
-            "database": db_health,
-            "webhook_worker": webhook_health,
-            "reconciliation_worker": recon_health,
-        },
+        "components": components,
     }

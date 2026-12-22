@@ -34,6 +34,9 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
 
+    security_opt:
+      - no-new-privileges:true
+
     depends_on:
       postgres:
         condition: service_healthy
@@ -56,6 +59,16 @@ services:
     ports:
       - "8000:8000"
 
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3).read()\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -75,6 +88,9 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
 
+    security_opt:
+      - no-new-privileges:true
+
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -86,13 +102,79 @@ services:
     container_name: commerce-reconciliation-worker
     restart: unless-stopped
 
-    command: python -m app.services.reconciliation_worker
+    command: python -m app.services.reconciliation_worker --run-immediately
 
     env_file:
       - .env
 
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+  # 6. Inventory Reservation Expiry Worker (scalable; protected by PG advisory lock)
+  reservation-expiry-worker:
+    image: commerce-platform-api:1.0
+    restart: unless-stopped
+
+    command: python -m app.services.reservation_expiry_worker
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+  # 7. Settlement Audit Outbox Worker (scalable; protected by SKIP LOCKED & leases)
+  settlement-audit-worker:
+    image: commerce-platform-api:1.0
+    restart: unless-stopped
+
+    command: python -m app.services.settlement_audit_worker
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+  # 8. Scheduled Maintenance Worker (recovers crashed job runs & prunes old history)
+  maintenance-worker:
+    image: commerce-platform-api:1.0
+    restart: unless-stopped
+
+    command: python -m app.services.maintenance_worker
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    security_opt:
+      - no-new-privileges:true
 
     depends_on:
       migrate:

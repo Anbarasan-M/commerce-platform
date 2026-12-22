@@ -16,8 +16,32 @@ from app.models.worker_job_run import WorkerJobRun
 
 logger = logging.getLogger(__name__)
 
-TRACKED_JOB_NAMES = ("webhook_worker", "reconciliation_worker", "settlement_audit_worker")
+TRACKED_JOB_NAMES = (
+    "webhook_worker",
+    "reconciliation_worker",
+    "settlement_audit_worker",
+    "reservation_expiry_worker",
+    "job_run_maintenance_worker",
+)
 _MAX_ERROR_LENGTH = 1000
+
+
+def get_stale_threshold_seconds(job_name: str) -> int:
+    """Return configured stale execution threshold (seconds) for a worker job."""
+    thresholds = {
+        "webhook_worker": settings.HEALTH_WORKER_HEARTBEAT_TTL_SECONDS,
+        "reconciliation_worker": settings.HEALTH_RECONCILIATION_HEARTBEAT_TTL_SECONDS,
+        "settlement_audit_worker": settings.HEALTH_SETTLEMENT_AUDIT_STALE_SECONDS,
+        "reservation_expiry_worker": settings.HEALTH_RESERVATION_EXPIRY_STALE_SECONDS,
+        "job_run_maintenance_worker": settings.HEALTH_JOB_PRUNE_STALE_SECONDS,
+    }
+    return thresholds.get(job_name, settings.HEALTH_WORKER_HEARTBEAT_TTL_SECONDS)
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _sanitize_error(message: str | None) -> str | None:
@@ -130,6 +154,62 @@ def finish_job_run(
         db.commit()
     except Exception:
         logger.exception("Failed to record job run completion for %s", run_id)
+        db.rollback()
+
+
+def record_worker_poll_heartbeat(
+    db: Session,
+    *,
+    job_name: str,
+    worker_id: str,
+    summary: dict[str, Any] | None = None,
+) -> None:
+    """
+    Persist an idle-poll heartbeat in WorkerJobRun without bloating execution history.
+
+    Updates heartbeat_at on the latest succeeded row for (job_name, worker_id) when one
+    exists; otherwise creates an initial succeeded heartbeat record.
+    """
+    if not hasattr(db, "execute") or not hasattr(db, "commit"):
+        return
+
+    now = datetime.now(timezone.utc)
+    safe_worker_id = worker_id[:100]
+    try:
+        latest_id = db.execute(
+            select(WorkerJobRun.id)
+            .where(
+                WorkerJobRun.job_name == job_name,
+                WorkerJobRun.worker_id == safe_worker_id,
+                WorkerJobRun.status == "succeeded",
+            )
+            .order_by(WorkerJobRun.started_at.desc(), WorkerJobRun.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if latest_id is not None:
+            db.execute(
+                update(WorkerJobRun)
+                .where(WorkerJobRun.id == latest_id)
+                .values(heartbeat_at=now, completed_at=now, summary=summary)
+            )
+        else:
+            db.add(
+                WorkerJobRun(
+                    id=uuid.uuid4(),
+                    job_name=job_name,
+                    worker_id=safe_worker_id,
+                    status="succeeded",
+                    started_at=now,
+                    completed_at=now,
+                    heartbeat_at=now,
+                    lease_expires_at=now + timedelta(seconds=settings.JOB_RUN_LEASE_TTL_SECONDS),
+                    duration_ms=Decimal("0.00"),
+                    summary=summary,
+                )
+            )
+        db.commit()
+    except Exception:
+        logger.exception("Failed to record poll heartbeat for %s", job_name)
         db.rollback()
 
 
@@ -416,14 +496,53 @@ def _single_worker_status(db: Session, job_name: str) -> dict[str, Any]:
             break
 
     latest = recent_runs[0] if recent_runs else None
+    stale_after = get_stale_threshold_seconds(job_name)
     current_status = "idle"
     if active_runs > 0:
         current_status = "running"
     elif latest is not None:
         current_status = latest.status
 
-    return {
+    health_status = "unknown"
+    health_reason: str | None = None
+    last_hb_at = None
+    if latest is None:
+        health_status = "unknown"
+        health_reason = "no_execution_history"
+    elif active_runs > 0:
+        health_status = "running"
+    elif latest.status in {"failed", "crashed"}:
+        health_status = "degraded"
+        health_reason = (
+            "stale_running_execution"
+            if latest.status == "crashed"
+            else "last_execution_failed"
+        )
+    else:
+        hb_candidate = latest.heartbeat_at or latest.completed_at or latest.started_at
+        if hb_candidate is not None:
+            hb_utc = _normalize_utc(hb_candidate)
+            last_hb_at = hb_utc.isoformat()
+            age_seconds = (now - hb_utc).total_seconds()
+            if age_seconds > stale_after:
+                health_status = "degraded"
+                health_reason = "stale_execution"
+            else:
+                health_status = "healthy"
+        else:
+            health_status = "unknown"
+            health_reason = "insufficient_execution_data"
+
+    if latest is not None and last_hb_at is None:
+        hb_candidate = latest.heartbeat_at or latest.completed_at or latest.started_at
+        if hb_candidate is not None:
+            last_hb_at = _normalize_utc(hb_candidate).isoformat()
+
+    status_payload = {
         "job_name": job_name,
+        "health_status": health_status,
+        "health_reason": health_reason,
+        "stale_threshold_seconds": stale_after,
         "current_status": current_status,
         "active_runs": active_runs,
         "last_started_at": latest.started_at.isoformat() if latest else None,
@@ -432,11 +551,13 @@ def _single_worker_status(db: Session, job_name: str) -> dict[str, Any]:
             if latest and latest.completed_at
             else None
         ),
+        "last_heartbeat_at": last_hb_at,
         "last_duration_ms": (
             float(latest.duration_ms)
             if latest and latest.duration_ms is not None
             else None
         ),
+        "last_summary": latest.summary if latest else None,
         "last_successful_execution_at": (
             last_success.isoformat() if last_success is not None else None
         ),
@@ -445,6 +566,59 @@ def _single_worker_status(db: Session, job_name: str) -> dict[str, Any]:
         ),
         "consecutive_failures": consecutive_failures,
     }
+    return status_payload
+
+
+def get_worker_health_from_db(
+    db: Session,
+    job_name: str,
+    *,
+    stale_after_seconds: int | None = None,
+) -> dict[str, Any]:
+    """
+    Authoritative multi-container worker health derived strictly from WorkerJobRun.
+
+    Returns status in {'healthy', 'running', 'degraded', 'unknown'}.
+    """
+    recover_crashed_job_runs(db)
+    info = _single_worker_status(db, job_name)
+    effective_stale = (
+        stale_after_seconds
+        if stale_after_seconds is not None
+        else info["stale_threshold_seconds"]
+    )
+    status_val = info["health_status"]
+    reason = info["health_reason"]
+    if (
+        stale_after_seconds is not None
+        and status_val in {"healthy", "degraded"}
+        and reason in {None, "stale_execution"}
+        and info["last_heartbeat_at"] is not None
+    ):
+        hb_dt = datetime.fromisoformat(info["last_heartbeat_at"])
+        age = (datetime.now(timezone.utc) - _normalize_utc(hb_dt)).total_seconds()
+        if age > effective_stale:
+            status_val = "degraded"
+            reason = "stale_execution"
+        else:
+            status_val = "healthy"
+            reason = None
+
+    result: dict[str, Any] = {
+        "status": status_val,
+        "active_runs": info["active_runs"],
+        "consecutive_failures": info["consecutive_failures"],
+        "stale_threshold_seconds": effective_stale,
+    }
+    if info["last_heartbeat_at"] is not None:
+        result["last_heartbeat_at"] = info["last_heartbeat_at"]
+    if info["last_successful_execution_at"] is not None:
+        result["last_successful_execution_at"] = info["last_successful_execution_at"]
+    if info["last_failed_execution_at"] is not None:
+        result["last_failed_execution_at"] = info["last_failed_execution_at"]
+    if reason is not None:
+        result["reason"] = reason
+    return result
 
 
 def get_worker_execution_status(db: Session) -> dict[str, Any]:

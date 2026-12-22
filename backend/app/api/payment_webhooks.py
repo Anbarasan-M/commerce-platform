@@ -25,7 +25,9 @@ async def razorpay_webhook(
         alias="X-Razorpay-Signature"
     ),
     x_razorpay_event_id: str = Header(
-        alias="x-razorpay-event-id"
+        alias="x-razorpay-event-id",
+        min_length=1,
+        max_length=100,
     ),
     db: Session = Depends(get_db),
 ):

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user, require_marketplace_admin
+from app.api.dependencies import require_active_marketplace_admin
 from app.core.config import settings
 from app.core.metrics import render_prometheus_metrics
 from app.database.database import engine
@@ -23,9 +23,9 @@ router = APIRouter(
 
 
 def require_operational_access(
-    current_user: User = Depends(require_marketplace_admin),
+    current_user: User = Depends(require_active_marketplace_admin),
 ) -> User:
-    """Require MARKETPLACE_ADMIN role to view platform-wide operational metrics."""
+    """Require active MARKETPLACE_ADMIN role to view platform-wide operational metrics."""
     return current_user
 
 

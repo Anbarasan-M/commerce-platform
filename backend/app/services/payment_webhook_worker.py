@@ -1,10 +1,12 @@
+import argparse
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import logging
 import threading
-from typing import Callable
+from typing import Callable, Sequence
 import uuid
 import signal
+from app.core.config import settings
 from app.core.logging import configure_logging
 
 from sqlalchemy import and_, or_, select, update
@@ -18,7 +20,11 @@ from app.core.metrics import (
 from app.database.database import SessionLocal
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.services.health_service import record_worker_heartbeat
-from app.services.job_monitoring_service import finish_job_run, start_job_run
+from app.services.job_monitoring_service import (
+    finish_job_run,
+    record_worker_poll_heartbeat,
+    start_job_run,
+)
 from app.services.payment_service import (
     PaymentCaptureConflictError,
     record_payment_capture_conflict,
@@ -228,6 +234,12 @@ def process_pending_webhook_events(
 
     if not claimed_events:
         record_worker_heartbeat("webhook_worker", healthy=True, details={"claimed": 0})
+        record_worker_poll_heartbeat(
+            db,
+            job_name="webhook_worker",
+            worker_id=lease_token,
+            summary={"claimed": 0, "processed": 0, "ignored": 0, "failed": 0},
+        )
         return {"claimed": 0, "processed": 0, "ignored": 0, "failed": 0}
 
     claimed_ids = []
@@ -600,8 +612,45 @@ def run_webhook_worker_loop(
             break
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Dedicated background worker for processing Razorpay webhook events.",
+    )
+    parser.add_argument(
+        "--poll-interval-seconds",
+        type=float,
+        default=settings.WEBHOOK_WORKER_POLL_INTERVAL_SECONDS,
+        help="Polling interval in seconds between webhook queue checks.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=settings.WEBHOOK_WORKER_BATCH_SIZE,
+        help="Maximum number of webhook events claimed per batch.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Process a single batch of pending webhook events and exit.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
+    args = _build_arg_parser().parse_args(argv)
+    if args.poll_interval_seconds <= 0:
+        raise ValueError("poll_interval_seconds must be positive")
+    if args.batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+
+    if args.once:
+        db = SessionLocal()
+        try:
+            process_pending_webhook_events(db, batch_size=args.batch_size)
+        finally:
+            db.close()
+        return 0
 
     stop_event = threading.Event()
 
@@ -612,13 +661,22 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_shutdown)
     signal.signal(signal.SIGTERM, handle_shutdown)
 
-    logger.info("Starting payment webhook worker")
+    logger.info(
+        "Starting payment webhook worker (interval=%ss, batch_size=%s)",
+        args.poll_interval_seconds,
+        args.batch_size,
+    )
 
     try:
-        run_webhook_worker_loop(stop_event=stop_event)
+        run_webhook_worker_loop(
+            stop_event=stop_event,
+            poll_interval_seconds=args.poll_interval_seconds,
+            batch_size=args.batch_size,
+        )
     finally:
         logger.info("Payment webhook worker stopped")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

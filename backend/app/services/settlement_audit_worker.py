@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import argparse
 import json
 import logging
 import re
+import signal
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.core.logging import correlation_scope
+from app.core.config import settings
+from app.core.logging import configure_logging, correlation_scope
 from app.core.metrics import Counter, Histogram, worker_execution_failures_total
 from app.database.database import SessionLocal
 from app.models.reconciliation_log import ReconciliationLog
@@ -19,6 +22,7 @@ from app.models.settlement_audit_outbox import SettlementAuditOutbox
 from app.services.health_service import record_worker_heartbeat
 from app.services.job_monitoring_service import (
     finish_job_run,
+    record_worker_poll_heartbeat,
     start_job_run,
 )
 from app.services.reconciliation_log_service import create_reconciliation_log
@@ -695,8 +699,8 @@ def process_pending_settlement_audit_outbox(
 def run_settlement_audit_worker_loop(
     *,
     stop_event: threading.Event,
-    poll_interval_seconds: float = 5.0,
-    batch_size: int = DEFAULT_BATCH_SIZE,
+    poll_interval_seconds: float | None = None,
+    batch_size: int | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     lock_ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
     base_backoff_seconds: int = DEFAULT_BASE_BACKOFF_SECONDS,
@@ -706,25 +710,118 @@ def run_settlement_audit_worker_loop(
     worker_id: str | None = None,
 ) -> None:
     """Continuously drain pending SettlementAuditOutbox events until stop_event is set."""
+    effective_interval = (
+        poll_interval_seconds
+        if poll_interval_seconds is not None
+        else settings.SETTLEMENT_AUDIT_POLL_INTERVAL_SECONDS
+    )
+    effective_batch = (
+        batch_size if batch_size is not None else settings.SETTLEMENT_AUDIT_BATCH_SIZE
+    )
+    if effective_interval <= 0:
+        raise ValueError("poll_interval_seconds must be positive")
+    if effective_batch <= 0:
+        raise ValueError("batch_size must be positive")
+
+    resolved_worker_id = worker_id or f"settlement-audit-{uuid4().hex[:8]}"
     while not stop_event.is_set():
         db = session_factory()
         try:
-            process_pending_settlement_audit_outbox(
+            counts = process_pending_settlement_audit_outbox(
                 db,
-                batch_size=batch_size,
+                batch_size=effective_batch,
                 max_attempts=max_attempts,
                 lock_ttl_seconds=lock_ttl_seconds,
                 base_backoff_seconds=base_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,
                 lease_renew_interval_seconds=lease_renew_interval_seconds,
                 session_factory=session_factory,
-                worker_id=worker_id,
+                worker_id=resolved_worker_id,
                 should_stop=stop_event.is_set,
             )
+            if counts.get("claimed", 0) == 0:
+                record_worker_poll_heartbeat(
+                    db,
+                    job_name="settlement_audit_worker",
+                    worker_id=resolved_worker_id,
+                    summary=counts,
+                )
         except Exception:
             db.rollback()
             logger.exception("Unhandled error in settlement audit outbox worker loop")
         finally:
             db.close()
 
-        stop_event.wait(poll_interval_seconds)
+        if stop_event.wait(effective_interval):
+            break
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Dedicated background worker for draining SettlementAuditOutbox events.",
+    )
+    parser.add_argument(
+        "--poll-interval-seconds",
+        type=float,
+        default=settings.SETTLEMENT_AUDIT_POLL_INTERVAL_SECONDS,
+        help="Polling interval in seconds between outbox drain cycles.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=settings.SETTLEMENT_AUDIT_BATCH_SIZE,
+        help="Maximum number of outbox events claimed per cycle.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Process a single batch of due outbox events and exit.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for the standalone settlement audit outbox worker."""
+    configure_logging()
+    args = _build_arg_parser().parse_args(argv)
+    if args.poll_interval_seconds <= 0:
+        raise ValueError("poll_interval_seconds must be positive")
+    if args.batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+
+    if args.once:
+        db = SessionLocal()
+        try:
+            process_pending_settlement_audit_outbox(db, batch_size=args.batch_size)
+        finally:
+            db.close()
+        return 0
+
+    stop_event = threading.Event()
+
+    def _handle_signal(signum, frame):
+        logger.info("Received signal %s; stopping settlement audit worker", signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    logger.info(
+        "Starting settlement audit outbox worker (interval=%ss, batch_size=%s)",
+        args.poll_interval_seconds,
+        args.batch_size,
+    )
+    try:
+        run_settlement_audit_worker_loop(
+            stop_event=stop_event,
+            poll_interval_seconds=args.poll_interval_seconds,
+            batch_size=args.batch_size,
+        )
+    finally:
+        logger.info("Settlement audit outbox worker stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

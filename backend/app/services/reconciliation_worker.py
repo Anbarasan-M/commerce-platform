@@ -9,6 +9,7 @@ import uuid
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.logging import configure_logging, correlation_scope
 from app.core.metrics import (
     reconciliation_cycle_duration_seconds,
@@ -257,13 +258,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--interval-seconds",
         type=float,
-        default=DEFAULT_RECONCILIATION_INTERVAL_SECONDS,
+        default=settings.RECONCILIATION_INTERVAL_SECONDS,
         help="Polling interval in seconds between reconciliation cycles.",
     )
     parser.add_argument(
         "--run-immediately",
         action="store_true",
+        default=settings.RECONCILIATION_RUN_IMMEDIATELY,
         help="Run one reconciliation cycle immediately on startup.",
+    )
+    parser.add_argument(
+        "--no-run-immediately",
+        action="store_true",
+        help="Wait one full interval before running the first reconciliation cycle.",
     )
     parser.add_argument(
         "--once",
@@ -294,11 +301,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
 
-    run_reconciliation_worker_loop(
-        stop_event=stop_event,
-        interval_seconds=args.interval_seconds,
-        run_immediately=args.run_immediately,
+    run_immediately = bool(args.run_immediately) and not bool(args.no_run_immediately)
+    logger.info(
+        "Starting reconciliation worker (interval=%ss, run_immediately=%s)",
+        args.interval_seconds,
+        run_immediately,
     )
+    try:
+        run_reconciliation_worker_loop(
+            stop_event=stop_event,
+            interval_seconds=args.interval_seconds,
+            run_immediately=run_immediately,
+        )
+    finally:
+        logger.info("Reconciliation worker stopped")
     return 0
 
 
