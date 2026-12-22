@@ -3,7 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import require_marketplace_admin
+from app.api.dependencies import require_active_marketplace_admin, require_marketplace_admin
 from app.database.dependencies import get_db
 from app.models.user import User
 from app.schemas.business import (
@@ -12,6 +12,7 @@ from app.schemas.business import (
     SellerListResponse,
     SellerRejectOrSuspendRequest,
 )
+from app.schemas.store import SellerStaffMemberResponse
 from app.services.business_service import (
     approve_seller,
     get_business_by_id,
@@ -19,6 +20,7 @@ from app.services.business_service import (
     reject_seller,
     suspend_seller,
 )
+from app.services.store_service import list_business_staff
 
 router = APIRouter(
     prefix="/admin/sellers",
@@ -57,6 +59,22 @@ def get_seller_detail(
             detail="Seller business not found",
         )
     return business
+
+
+@router.get("/{business_id}/staff", response_model=list[SellerStaffMemberResponse])
+def list_seller_staff_for_admin(
+    business_id: UUID,
+    _: User = Depends(require_active_marketplace_admin),
+    db: Session = Depends(get_db),
+):
+    """Read-only list of staff/members for any seller business (marketplace admin only)."""
+    business = get_business_by_id(db, business_id)
+    if not business:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Seller business not found",
+        )
+    return list_business_staff(db=db, business_id=business_id)
 
 
 @router.post("/{business_id}/approve", response_model=BusinessResponse)

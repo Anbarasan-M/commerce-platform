@@ -1,13 +1,23 @@
 from decimal import Decimal, ROUND_HALF_UP
+from math import ceil
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError, MultipleResultsFound
 from sqlalchemy.orm import Session
 
 from app.models.business import Business
 from app.models.commission_rule import CommissionRule
 from app.models.seller_order import SellerOrder
 from app.models.user import User
+
+
+class CommissionRuleNotFoundError(ValueError):
+    """Raised when a requested commission rule does not exist."""
+
+
+class CommissionRuleConflictError(ValueError):
+    """Raised when a commission rule operation would violate uniqueness or leave no default."""
 
 MONEY_QUANT = Decimal("0.01")
 RATE_QUANT = Decimal("0.0001")
@@ -446,3 +456,254 @@ def allocate_gateway_fee_deterministically(
         )
         for so in ordered
     }
+
+
+def _serialize_commission_rule(
+    rule: CommissionRule,
+    business: Business | None = None,
+) -> dict:
+    return {
+        "id": rule.id,
+        "business_id": rule.business_id,
+        "business_name": business.name if business is not None else None,
+        "business_slug": business.slug if business is not None else None,
+        "scope": "default" if rule.business_id is None else "seller_override",
+        "rate": Decimal(str(rule.rate)).quantize(RATE_QUANT, rounding=ROUND_HALF_UP),
+        "is_active": rule.is_active,
+        "created_by_user_id": rule.created_by_user_id,
+        "created_at": rule.created_at,
+        "updated_at": rule.updated_at,
+    }
+
+
+def list_commission_rules(
+    db: Session,
+    *,
+    business_id: UUID | None = None,
+    scope: str | None = None,
+    is_active: bool | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict:
+    """List platform default and seller-override commission rules with pagination."""
+    stmt = select(CommissionRule)
+    if scope == "default":
+        stmt = stmt.where(CommissionRule.business_id.is_(None))
+    elif scope == "seller_override":
+        stmt = stmt.where(CommissionRule.business_id.is_not(None))
+    elif scope is not None:
+        raise ValueError("scope must be 'default' or 'seller_override'")
+
+    if business_id is not None:
+        stmt = stmt.where(CommissionRule.business_id == business_id)
+    if is_active is not None:
+        stmt = stmt.where(CommissionRule.is_active.is_(is_active))
+
+    total = db.execute(
+        select(func.count()).select_from(stmt.subquery())
+    ).scalar_one()
+    total_pages = ceil(total / page_size) if total else 0
+    skip = (page - 1) * page_size
+    if total == 0 or skip >= total:
+        return {
+            "items": [],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }
+
+    scope_rank = case((CommissionRule.business_id.is_(None), 0), else_=1)
+    rules = list(
+        db.execute(
+            stmt.order_by(
+                CommissionRule.is_active.desc(),
+                scope_rank.asc(),
+                CommissionRule.created_at.desc(),
+                CommissionRule.id.desc(),
+            )
+            .offset(skip)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    biz_ids = {r.business_id for r in rules if r.business_id is not None}
+    biz_map: dict[UUID, Business] = {}
+    if biz_ids:
+        biz_rows = (
+            db.execute(select(Business).where(Business.id.in_(biz_ids)))
+            .scalars()
+            .all()
+        )
+        biz_map = {b.id: b for b in biz_rows}
+
+    return {
+        "items": [
+            _serialize_commission_rule(r, biz_map.get(r.business_id) if r.business_id else None)
+            for r in rules
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+def get_commission_rule_by_id(db: Session, rule_id: UUID) -> dict:
+    """Fetch a single commission rule by ID with optional seller metadata."""
+    rule = db.get(CommissionRule, rule_id)
+    if rule is None:
+        raise CommissionRuleNotFoundError("Commission rule not found")
+    business = db.get(Business, rule.business_id) if rule.business_id else None
+    return _serialize_commission_rule(rule, business)
+
+
+def get_effective_default_commission_rule(db: Session) -> dict:
+    """Return the single active platform-default commission rule."""
+    try:
+        rule = db.execute(
+            select(CommissionRule).where(
+                CommissionRule.business_id.is_(None),
+                CommissionRule.is_active.is_(True),
+            )
+        ).scalar_one_or_none()
+    except MultipleResultsFound as exc:
+        raise CommissionRuleConflictError(
+            "Multiple active default commission rules detected"
+        ) from exc
+
+    if rule is None:
+        raise CommissionRuleNotFoundError(
+            "No active platform default commission rule is configured"
+        )
+    return _serialize_commission_rule(rule, None)
+
+
+def create_commission_rule(
+    db: Session,
+    *,
+    business_id: UUID | None,
+    rate: Decimal,
+    is_active: bool = True,
+    actor_user: User,
+) -> dict:
+    """Create a platform-default or seller-override commission rule safely."""
+    _require_marketplace_admin(actor_user)
+    normalized_rate = _validate_rate(rate)
+
+    if is_active:
+        try:
+            if business_id is None:
+                rule = set_platform_default_commission_rate(
+                    db, rate=normalized_rate, actor_user=actor_user
+                )
+                return _serialize_commission_rule(rule, None)
+            rule = set_seller_commission_override(
+                db, business_id=business_id, rate=normalized_rate, actor_user=actor_user
+            )
+            business = db.get(Business, business_id)
+            return _serialize_commission_rule(rule, business)
+        except IntegrityError as exc:
+            db.rollback()
+            raise CommissionRuleConflictError(
+                "An active commission rule already exists for this scope"
+            ) from exc
+
+    business = None
+    if business_id is not None:
+        business = db.get(Business, business_id)
+        if business is None:
+            raise CommissionRuleNotFoundError("Seller business not found")
+
+    try:
+        rule = CommissionRule(
+            business_id=business_id,
+            rate=normalized_rate,
+            is_active=False,
+            created_by_user_id=actor_user.id,
+        )
+        db.add(rule)
+        db.commit()
+        db.refresh(rule)
+        return _serialize_commission_rule(rule, business)
+    except IntegrityError as exc:
+        db.rollback()
+        raise CommissionRuleConflictError(
+            "Commission rule conflicts with an existing rule"
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+def update_commission_rule(
+    db: Session,
+    *,
+    rule_id: UUID,
+    rate: Decimal | None = None,
+    is_active: bool | None = None,
+    actor_user: User,
+) -> dict:
+    """
+    Update a commission rule's rate and/or active state without affecting historical SellerOrders.
+
+    Activating a rule atomically deactivates any competing active rule in the same scope.
+    Deactivating the sole active platform default rule is rejected with CommissionRuleConflictError.
+    """
+    _require_marketplace_admin(actor_user)
+    if rate is None and is_active is None:
+        raise ValueError("At least one of rate or is_active must be provided")
+
+    normalized_rate = _validate_rate(rate) if rate is not None else None
+
+    try:
+        rule = db.execute(
+            select(CommissionRule)
+            .where(CommissionRule.id == rule_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if rule is None:
+            raise CommissionRuleNotFoundError("Commission rule not found")
+
+        if is_active is False and rule.business_id is None and rule.is_active:
+            raise CommissionRuleConflictError(
+                "Cannot deactivate the active platform default commission rule without setting a replacement"
+            )
+
+        if is_active is True and not rule.is_active:
+            competing_stmt = select(CommissionRule).where(
+                CommissionRule.id != rule.id,
+                CommissionRule.is_active.is_(True),
+            )
+            if rule.business_id is None:
+                competing_stmt = competing_stmt.where(CommissionRule.business_id.is_(None))
+            else:
+                competing_stmt = competing_stmt.where(
+                    CommissionRule.business_id == rule.business_id
+                )
+            competing_rules = (
+                db.execute(competing_stmt.with_for_update()).scalars().all()
+            )
+            for other in competing_rules:
+                other.is_active = False
+            db.flush()
+
+        if normalized_rate is not None:
+            rule.rate = normalized_rate
+        if is_active is not None:
+            rule.is_active = is_active
+
+        db.commit()
+        db.refresh(rule)
+        business = db.get(Business, rule.business_id) if rule.business_id else None
+        return _serialize_commission_rule(rule, business)
+    except IntegrityError as exc:
+        db.rollback()
+        raise CommissionRuleConflictError(
+            "An active commission rule already exists for this scope"
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise

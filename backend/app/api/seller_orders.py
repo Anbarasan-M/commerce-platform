@@ -8,8 +8,8 @@ from app.api.dependencies import get_current_business_membership, require_busine
 from app.database.dependencies import get_db
 from app.models.business_membership import BusinessMembership
 from app.schemas.order import (
-    SellerOrderListResponse,
-    SellerOrderResponse,
+    SellerOrderDetailListResponse,
+    SellerOrderDetailResponse,
     SellerOrderStatusUpdate,
 )
 from app.schemas.refund import RefundListResponse
@@ -28,7 +28,7 @@ router = APIRouter(
 
 @router.get(
     "/{business_id}/seller-orders",
-    response_model=SellerOrderListResponse,
+    response_model=SellerOrderDetailListResponse,
 )
 def list_business_seller_orders(
     business_id: UUID,
@@ -50,7 +50,7 @@ def list_business_seller_orders(
 
 @router.get(
     "/{business_id}/seller-orders/{seller_order_id}",
-    response_model=SellerOrderResponse,
+    response_model=SellerOrderDetailResponse,
 )
 def get_business_seller_order(
     business_id: UUID,
@@ -74,7 +74,7 @@ def get_business_seller_order(
 
 @router.patch(
     "/{business_id}/seller-orders/{seller_order_id}/status",
-    response_model=SellerOrderResponse,
+    response_model=SellerOrderDetailResponse,
 )
 def change_seller_order_status(
     business_id: UUID,

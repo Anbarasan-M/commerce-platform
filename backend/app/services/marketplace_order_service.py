@@ -107,6 +107,16 @@ def _serialize_seller_order(so: SellerOrder, items: list[OrderItem]) -> dict:
     }
 
 
+def _serialize_seller_order_detail(so: SellerOrder, items: list[OrderItem]) -> dict:
+    """Serialize SellerOrder with financial breakdown for authorized seller/admin views only."""
+    data = _serialize_seller_order(so, items)
+    data["commission_rate"] = so.commission_rate
+    data["commission_amount"] = so.commission_amount
+    data["gateway_fee_amount"] = so.gateway_fee_amount
+    data["net_seller_amount"] = so.net_seller_amount
+    return data
+
+
 def serialize_marketplace_order(db: Session, order: Order) -> dict:
     seller_orders = (
         db.execute(
@@ -534,7 +544,10 @@ def list_seller_orders(
         items_by_so.setdefault(item.seller_order_id, []).append(item)
 
     return {
-        "items": [_serialize_seller_order(so, items_by_so.get(so.id, [])) for so in sos],
+        "items": [
+            _serialize_seller_order_detail(so, items_by_so.get(so.id, []))
+            for so in sos
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -563,7 +576,7 @@ def get_seller_order_by_id(
         .filter(OrderItem.seller_order_id == so.id)
         .all()
     )
-    return _serialize_seller_order(so, items)
+    return _serialize_seller_order_detail(so, items)
 
 
 SELLER_ORDER_TRANSITIONS = {
@@ -711,7 +724,7 @@ def update_seller_order_status(
             .filter(OrderItem.seller_order_id == so.id)
             .all()
         )
-        return _serialize_seller_order(so, items)
+        return _serialize_seller_order_detail(so, items)
     except Exception:
         db.rollback()
         raise

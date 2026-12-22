@@ -66,7 +66,7 @@ def get_store_endpoint(
     business_id: UUID,
     store_id: UUID,
     membership: BusinessMembership = Depends(
-        require_business_role(["owner", "admin"])
+        require_business_role(["owner", "admin", "staff"])
     ),
     db: Session = Depends(get_db)
 ):
@@ -123,7 +123,7 @@ def update_store_endpoint(
 def get_business_stores_endpoint(
     business_id: UUID,
     membership: BusinessMembership = Depends(
-        require_business_role(["owner", "admin"])
+        require_business_role(["owner", "admin", "staff"])
     ),
     db: Session = Depends(get_db)
 ):

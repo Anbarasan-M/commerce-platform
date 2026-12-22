@@ -1,7 +1,9 @@
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
+from app.models.business_membership import BusinessMembership
 from app.models.store import Store
+from app.models.user import User
 from app.schemas.store import StoreCreate, StoreUpdate
 
 
@@ -175,3 +177,30 @@ def deactivate_store(db: Session, business_id, store_id) -> Store:
         raise
 
     return store
+
+
+def list_business_staff(db: Session, *, business_id) -> list[dict]:
+    """Return read-only safe staff/member projections strictly scoped to one business."""
+    rows = (
+        db.query(BusinessMembership, User)
+        .join(User, User.id == BusinessMembership.user_id)
+        .filter(BusinessMembership.business_id == business_id)
+        .order_by(
+            BusinessMembership.role.asc(),
+            User.first_name.asc(),
+            BusinessMembership.id.asc(),
+        )
+        .all()
+    )
+    return [
+        {
+            "membership_id": membership.id,
+            "user_id": user.id,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "email": user.email,
+            "role": membership.role,
+            "status": membership.status,
+        }
+        for membership, user in rows
+    ]

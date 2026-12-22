@@ -133,8 +133,110 @@ class SellerOrderResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class SellerOrderDetailResponse(SellerOrderResponse):
+    """Seller- and admin-only SellerOrder view including financial breakdown."""
+
+    commission_rate: Decimal
+    commission_amount: Decimal
+    gateway_fee_amount: Decimal
+    net_seller_amount: Decimal
+
+
 class SellerOrderListResponse(PaginatedResponse[SellerOrderResponse]):
     pass
+
+
+class SellerOrderDetailListResponse(PaginatedResponse[SellerOrderDetailResponse]):
+    pass
+
+
+class AdminPaymentSummary(BaseModel):
+    id: UUID
+    payment_number: str
+    provider: str
+    status: str
+    amount: Decimal
+    currency: str
+    payment_method: str | None = None
+    provider_order_id: str | None = None
+    provider_payment_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminRefundSummary(BaseModel):
+    id: UUID
+    refund_number: str
+    payment_id: UUID
+    seller_order_id: UUID | None = None
+    amount: Decimal
+    currency: str
+    status: str
+    refund_type: str
+    is_orphaned_capture_refund: bool
+    commissionable_refund_amount: Decimal | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminSellerOrderResponse(SellerOrderDetailResponse):
+    business_name: str | None = None
+    business_slug: str | None = None
+
+
+class AdminMarketplaceOrderSummary(BaseModel):
+    id: UUID
+    order_number: str
+    is_guest: bool
+    customer_id: UUID | None = None
+    customer_name: str
+    currency: str
+    subtotal: Decimal
+    shipping_fee: Decimal
+    discount_amount: Decimal
+    total_amount: Decimal
+    status: str
+    payment_status: str
+    refund_status: str
+    seller_order_count: int
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminMarketplaceOrderListResponse(PaginatedResponse[AdminMarketplaceOrderSummary]):
+    pass
+
+
+class AdminMarketplaceOrderDetailResponse(BaseModel):
+    id: UUID
+    order_number: str
+    is_guest: bool
+    customer_id: UUID | None = None
+    customer_name: str
+    shipping_city: str | None = None
+    shipping_state: str | None = None
+    shipping_country_code: str | None = None
+    currency: str
+    subtotal: Decimal
+    shipping_fee: Decimal
+    discount_amount: Decimal
+    total_amount: Decimal
+    status: str
+    payment_status: str
+    refund_status: str
+    seller_orders: list[AdminSellerOrderResponse] = []
+    payments: list[AdminPaymentSummary] = []
+    refunds: list[AdminRefundSummary] = []
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SellerOrderStatusUpdate(BaseModel):

@@ -12,6 +12,7 @@ from app.models.user import User
 from app.models.business_membership import BusinessMembership
 
 from app.schemas.business import BusinessCreate, BusinessResponse, BusinessUpdate
+from app.schemas.store import SellerStaffMemberResponse
 
 from app.services.business_service import (
     BusinessSlugConflictError,
@@ -21,6 +22,7 @@ from app.services.business_service import (
     update_business,
     deactivate_business
 )
+from app.services.store_service import list_business_staff
 
 from uuid import UUID
 
@@ -89,6 +91,18 @@ def get_business_endpoint(
         )
 
     return business
+
+
+@router.get("/{business_id}/staff", response_model=list[SellerStaffMemberResponse])
+def list_business_staff_endpoint(
+    business_id: UUID,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin", "staff"])
+    ),
+    db: Session = Depends(get_db),
+):
+    """Read-only list of staff/members belonging strictly to this seller business."""
+    return list_business_staff(db=db, business_id=membership.business_id)
 
 @router.patch("/{business_id}", response_model=BusinessResponse)
 def update_business_endpoint(

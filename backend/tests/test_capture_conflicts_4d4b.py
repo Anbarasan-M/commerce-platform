@@ -336,6 +336,14 @@ def _verify_migration_7_upgrade_downgrade_and_constraints(
     uniques = {u["name"] for u in insp.get_unique_constraints("payment_capture_conflicts")}
     assert "uq_capture_conflicts_recovery_refund_id" in uniques
 
+    # Seed parent order/payment while schema matches current ORM models (head)
+    s_seed = SessionLocal()
+    try:
+        seeded = _seed_marketplace_order(s_seed, payment_status="failed")
+        s_seed.commit()
+    finally:
+        s_seed.close()
+
     # Test reversible downgrade -> re-upgrade on clean disposable DB + pre-existing row backfill
     command.downgrade(alembic_cfg, "j7e8f9a0b1c2")
     insp_down = inspect(pg_engine)
@@ -346,7 +354,6 @@ def _verify_migration_7_upgrade_downgrade_and_constraints(
     # Seed pre-existing pre-Migration-7 open conflict row before re-upgrading
     s = SessionLocal()
     try:
-        seeded = _seed_marketplace_order(s, payment_status="failed")
         pre_cid = uuid.uuid4()
         s.execute(
             text(
@@ -365,7 +372,7 @@ def _verify_migration_7_upgrade_downgrade_and_constraints(
     finally:
         s.close()
 
-    command.upgrade(alembic_cfg, "k8f9a0b1c2d3")
+    command.upgrade(alembic_cfg, "head")
 
     # Pre-existing row got safe server_default detected_via='webhook' and passes invariant
     s = SessionLocal()

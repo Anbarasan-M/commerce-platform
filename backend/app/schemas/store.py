@@ -26,3 +26,15 @@ class StoreUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     logo_url: str | None = Field(default=None, max_length=500)
     banner_url: str | None = Field(default=None, max_length=500)
+
+
+class SellerStaffMemberResponse(BaseModel):
+    """Safe read-only projection of a seller business member (no credentials or internal secrets)."""
+
+    membership_id: UUID
+    user_id: UUID
+    first_name: str
+    last_name: str | None = None
+    email: str
+    role: str
+    status: str
