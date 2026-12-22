@@ -341,6 +341,7 @@ def test_ledger_idempotency_immutability_currency_and_balances(
     assert bal_after["total_balance"] == Decimal("491.00")  # 489 + 11 - 9
 
     # Mark 1 entry as settled and post settlement_payout (-500.00) -> excluded from unsettled_balance
+    settled_ts = datetime.now(timezone.utc)
     settlement = SellerSettlement(
         business_id=biz.id,
         settlement_number="SET-LED-1",
@@ -348,6 +349,13 @@ def test_ledger_idempotency_immutability_currency_and_balances(
         gross_amount=Decimal("500.00"),
         net_payout_amount=Decimal("500.00"),
         status="paid",
+        created_by_user_id=admin.id,
+        approved_by_user_id=admin.id,
+        approved_at=settled_ts,
+        paid_by_user_id=admin.id,
+        paid_at=settled_ts,
+        payout_method="bank_transfer",
+        payout_reference="UTR-LED-1",
     )
     db_session.add(settlement)
     db_session.flush()
@@ -367,6 +375,8 @@ def test_ledger_idempotency_immutability_currency_and_balances(
 
     bal_settled = get_seller_balance(db_session, business_id=biz.id)
     assert bal_settled["total_balance"] == Decimal("-9.00")
+    assert bal_settled["available_unsettled_balance"] == Decimal("-9.00")
+    assert bal_settled["pending_settlement_balance"] == Decimal("0.00")
     assert bal_settled["unsettled_balance"] == Decimal("-9.00")
     assert bal_settled["settled_payout_total"] == Decimal("-500.00")
 

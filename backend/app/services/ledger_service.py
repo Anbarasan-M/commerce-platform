@@ -13,8 +13,9 @@ from app.models.payment import Payment
 from app.models.refund import Refund
 from app.models.seller_ledger_entry import LEDGER_ENTRY_TYPES, SellerLedgerEntry
 from app.models.seller_order import SellerOrder
-from app.models.seller_settlement import SellerSettlementItem
+from app.models.seller_settlement import SellerSettlement, SellerSettlementItem
 from app.models.user import User
+from app.models.user_role import UserRole
 
 MONEY_QUANT = Decimal("0.01")
 
@@ -36,11 +37,34 @@ def _require_decimal(value: Decimal, field_name: str) -> Decimal:
     return value
 
 
-def _require_marketplace_admin(actor_user: User | None) -> User:
-    if actor_user is None or "MARKETPLACE_ADMIN" not in actor_user.role_names:
+def _require_marketplace_admin(
+    actor_user: User | None,
+    *,
+    db: Session | None = None,
+) -> User:
+    if actor_user is None or not bool(getattr(actor_user, "is_active", False)):
         raise PermissionError(
-            "Only MARKETPLACE_ADMIN can authorize seller ledger adjustments"
+            "Only active MARKETPLACE_ADMIN users can authorize seller ledger adjustments"
         )
+    if "MARKETPLACE_ADMIN" not in actor_user.role_names:
+        raise PermissionError(
+            "Only active MARKETPLACE_ADMIN users can authorize seller ledger adjustments"
+        )
+    if db is not None:
+        db_admin = db.execute(
+            select(User.id)
+            .join(UserRole, UserRole.user_id == User.id)
+            .where(
+                User.id == actor_user.id,
+                User.is_active.is_(True),
+                UserRole.role == "MARKETPLACE_ADMIN",
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if db_admin is None:
+            raise PermissionError(
+                "Only active MARKETPLACE_ADMIN users can authorize seller ledger adjustments"
+            )
     return actor_user
 
 
@@ -472,13 +496,26 @@ def post_seller_adjustment(
 ) -> tuple[SellerLedgerEntry, bool]:
     """
     Post an admin-authorized credit (+) or debit (-) seller_adjustment with audit metadata.
-    Commits atomically.
+
+    Acquires Business row lock (FOR UPDATE) before posting so seller adjustments serialize
+    strictly in canonical hierarchy order (Business -> SellerLedgerEntry) against settlement
+    creation and other seller-level balance mutations. Commits atomically.
     """
-    _require_marketplace_admin(actor_user)
+    _require_marketplace_admin(actor_user, db=db)
     if not description or not description.strip():
         raise ValueError("Adjustment description is required for audit trail")
 
     try:
+        # Lock Business row first (Business -> SellerLedgerEntry canonical prefix).
+        locked_business = db.execute(
+            select(Business)
+            .where(Business.id == business_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if locked_business is None:
+            raise ValueError("Seller business not found")
+
         entry, created = post_ledger_entry(
             db,
             business_id=business_id,
@@ -511,22 +548,48 @@ def post_compensating_entry(
     """
     Post an append-only compensating seller_adjustment referencing an immutable ledger entry.
     Defaults to exact negation (-original.amount) when amount is omitted.
+
+    Resolves the owning Business first via unlocked projection, then acquires row locks
+    strictly in canonical order (Business -> SellerLedgerEntry) to avoid lock-order inversion.
     """
-    _require_marketplace_admin(actor_user)
+    _require_marketplace_admin(actor_user, db=db)
     if not reason or not reason.strip():
         raise ValueError("Compensating entry reason is required")
 
-    original = db.get(SellerLedgerEntry, original_entry_id)
-    if original is None:
+    target_business_id = db.execute(
+        select(SellerLedgerEntry.business_id).where(
+            SellerLedgerEntry.id == original_entry_id
+        )
+    ).scalar_one_or_none()
+    if target_business_id is None:
         raise ValueError("Original ledger entry not found")
 
-    comp_amount = (
-        -Decimal(str(original.amount))
-        if amount is None
-        else _require_decimal(amount, "amount")
-    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
-
     try:
+        # Canonical lock hierarchy: Business -> SellerLedgerEntry (never reverse order).
+        locked_business = db.execute(
+            select(Business)
+            .where(Business.id == target_business_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if locked_business is None:
+            raise ValueError("Seller business not found")
+
+        original = db.execute(
+            select(SellerLedgerEntry)
+            .where(SellerLedgerEntry.id == original_entry_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if original is None:
+            raise ValueError("Original ledger entry not found")
+
+        comp_amount = (
+            -Decimal(str(original.amount))
+            if amount is None
+            else _require_decimal(amount, "amount")
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
         entry, created = post_ledger_entry(
             db,
             business_id=original.business_id,
@@ -556,11 +619,16 @@ def get_seller_balance(
     currency: str | None = None,
 ) -> dict:
     """
-    Calculate currency-safe Decimal balances for a seller from immutable ledger entries.
+    Calculate currency-isolated Decimal balances for a seller from immutable ledger entries.
 
     - total_balance: net sum of all ledger entries (including settlement_payouts)
-    - unsettled_balance: net sum of eligible entries not yet linked to SellerSettlementItem
-      (excluding settlement_payout entries)
+    - available_unsettled_balance (also returned as unsettled_balance for compatibility):
+      net sum of eligible entries not claimed by an active item on a pending/approved/paid
+      settlement (failed settlements' inactive/released items remain eligible; settlement_payout
+      entries are always excluded; negative balances carry forward)
+    - pending_settlement_balance: net sum of ledger entries claimed by active items on
+      pending or approved settlements
+    - settled_payout_total: cumulative sum of recorded settlement_payout ledger entries
     """
     business = db.get(Business, business_id)
     if business is None:
@@ -591,16 +659,53 @@ def get_seller_balance(
         breakdown[entry_type] = dec_sub
         total_balance += dec_sub
 
-    settled_entry_ids = select(SellerSettlementItem.ledger_entry_id)
-    unsettled_raw = db.execute(
+    active_claimed_entry_ids = (
+        select(SellerSettlementItem.ledger_entry_id)
+        .join(
+            SellerSettlement,
+            SellerSettlement.id == SellerSettlementItem.settlement_id,
+        )
+        .where(
+            SellerSettlementItem.is_active.is_(True),
+            SellerSettlement.business_id == business_id,
+            SellerSettlement.currency == target_currency,
+            SellerSettlement.status.in_(("pending", "approved", "paid")),
+        )
+    )
+    available_raw = db.execute(
         select(func.coalesce(func.sum(SellerLedgerEntry.amount), 0)).where(
             SellerLedgerEntry.business_id == business_id,
             SellerLedgerEntry.currency == target_currency,
             SellerLedgerEntry.entry_type != "settlement_payout",
-            SellerLedgerEntry.id.not_in(settled_entry_ids),
+            SellerLedgerEntry.id.not_in(active_claimed_entry_ids),
         )
     ).scalar_one()
-    unsettled_balance = Decimal(str(unsettled_raw)).quantize(
+    available_unsettled_balance = Decimal(str(available_raw)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+
+    reserved_entry_ids = (
+        select(SellerSettlementItem.ledger_entry_id)
+        .join(
+            SellerSettlement,
+            SellerSettlement.id == SellerSettlementItem.settlement_id,
+        )
+        .where(
+            SellerSettlementItem.is_active.is_(True),
+            SellerSettlement.business_id == business_id,
+            SellerSettlement.currency == target_currency,
+            SellerSettlement.status.in_(("pending", "approved")),
+        )
+    )
+    pending_raw = db.execute(
+        select(func.coalesce(func.sum(SellerLedgerEntry.amount), 0)).where(
+            SellerLedgerEntry.business_id == business_id,
+            SellerLedgerEntry.currency == target_currency,
+            SellerLedgerEntry.entry_type != "settlement_payout",
+            SellerLedgerEntry.id.in_(reserved_entry_ids),
+        )
+    ).scalar_one()
+    pending_settlement_balance = Decimal(str(pending_raw)).quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
     )
 
@@ -608,7 +713,9 @@ def get_seller_balance(
         "business_id": business_id,
         "currency": target_currency,
         "total_balance": total_balance.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP),
-        "unsettled_balance": unsettled_balance,
+        "available_unsettled_balance": available_unsettled_balance,
+        "pending_settlement_balance": pending_settlement_balance,
+        "unsettled_balance": available_unsettled_balance,
         "settled_payout_total": breakdown["settlement_payout"],
         "breakdown": breakdown,
     }
