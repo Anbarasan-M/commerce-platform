@@ -11,6 +11,8 @@ from app.models.cart import Cart
 from app.models.user import User
 from app.schemas.order import (
     CheckoutRequest,
+    GuestOrderClaimRequest,
+    GuestOrderClaimResponse,
     GuestOrderLookupRequest,
     MarketplaceOrderListResponse,
     MarketplaceOrderResponse,
@@ -21,6 +23,7 @@ from app.services.marketplace_order_service import (
     build_checkout_scope_key,
     cancel_customer_unpaid_order,
     checkout_marketplace_cart,
+    claim_guest_orders,
     compute_checkout_request_hash,
     get_customer_order_by_id,
     list_customer_orders,
@@ -220,5 +223,48 @@ def guest_order_lookup(
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+
+
+@router.post(
+    "/orders/guest/claim",
+    response_model=GuestOrderClaimResponse,
+    dependencies=[Depends(rate_limit_guest_lookup)],
+)
+def claim_my_guest_orders(
+    payload: GuestOrderClaimRequest,
+    current_user: User = Depends(require_platform_role(["CUSTOMER"])),
+    db: Session = Depends(get_db),
+):
+    """Claim one or more guest marketplace orders matching the authenticated user's verified email."""
+    requested: list[str] = []
+    if payload.order_number:
+        requested.append(payload.order_number)
+    if payload.order_numbers:
+        requested.extend(payload.order_numbers)
+
+    if not requested:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide order_number or order_numbers to claim",
+        )
+
+    customer = get_or_create_marketplace_customer(db, current_user)
+    try:
+        return claim_guest_orders(
+            db,
+            user=current_user,
+            customer_id=customer.id,
+            order_numbers=requested,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )

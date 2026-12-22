@@ -66,6 +66,16 @@ def _resolve_user_from_bearer_token(
             detail="User not found or inactive",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    # DB-backed, multi-container access-token revocation via monotonic User.token_version.
+    # Legacy tokens issued before R5 lack "ver" and default to 0 until the first revocation event.
+    token_ver = payload.get("ver", 0)
+    if isinstance(token_ver, bool) or not isinstance(token_ver, int) or token_ver != user.token_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 

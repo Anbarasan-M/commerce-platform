@@ -621,6 +621,105 @@ def lookup_guest_order(
     return serialize_marketplace_order(db, order)
 
 
+def claim_guest_orders(
+    db: Session,
+    *,
+    user,
+    customer_id: UUID,
+    order_numbers: list[str],
+) -> dict:
+    """Safely claim one or more guest marketplace orders for a verified authenticated customer.
+
+    Requirements:
+    - Authenticated user's email must be verified (user.is_verified is True).
+    - Orders must be marketplace orders (Order.business_id IS NULL).
+    - Order.customer_email (normalized) must exactly match user.email (normalized).
+    - Already-claimed orders owned by this customer return idempotently as 'already_claimed'.
+    - Registered/legacy/other-customer/wrong-email orders are rejected without leaking details.
+    - Historical order, shipping, and payment snapshots remain untouched.
+    - Rows are locked in canonical Order.id ASC order with populate_existing=True.
+    """
+    if not getattr(user, "is_verified", False):
+        raise PermissionError(
+            "Email verification is required before claiming guest orders"
+        )
+
+    normalized_numbers: list[str] = []
+    seen: set[str] = set()
+    for raw in order_numbers:
+        num = (raw or "").strip().upper()
+        if not num:
+            raise ValueError("Order number cannot be blank")
+        if num not in seen:
+            seen.add(num)
+            normalized_numbers.append(num)
+
+    if not normalized_numbers:
+        raise ValueError("At least one order number is required")
+
+    verified_email = user.email.strip().lower()
+
+    try:
+        # Only marketplace orders (business_id IS NULL) are eligible for guest claiming.
+        candidate_orders = db.execute(
+            select(Order)
+            .where(
+                Order.order_number.in_(normalized_numbers),
+                Order.business_id.is_(None),
+            )
+            .order_by(Order.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalars().all()
+
+        orders_by_number = {order.order_number: order for order in candidate_orders}
+
+        claimed: list[dict] = []
+        already_claimed: list[dict] = []
+        rejected: list[dict] = []
+
+        for num in normalized_numbers:
+            order = orders_by_number.get(num)
+            if order is None:
+                rejected.append(
+                    {"order_number": num, "reason": "Order not found or not eligible for claiming"}
+                )
+                continue
+
+            if order.customer_email.strip().lower() != verified_email:
+                rejected.append(
+                    {"order_number": num, "reason": "Order not found or not eligible for claiming"}
+                )
+                continue
+
+            if order.customer_id == customer_id:
+                already_claimed.append(serialize_marketplace_order(db, order))
+                continue
+
+            if order.customer_id is not None:
+                rejected.append(
+                    {"order_number": num, "reason": "Order not found or not eligible for claiming"}
+                )
+                continue
+
+            order.customer_id = customer_id
+            db.flush()
+            claimed.append(serialize_marketplace_order(db, order))
+
+        db.commit()
+        return {
+            "claimed": claimed,
+            "already_claimed": already_claimed,
+            "rejected": rejected,
+        }
+    except (PermissionError, ValueError):
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
 def cancel_customer_unpaid_order(
     db: Session,
     *,

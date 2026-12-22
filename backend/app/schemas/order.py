@@ -299,3 +299,21 @@ class MarketplaceOrderListResponse(PaginatedResponse[MarketplaceOrderResponse]):
 class GuestOrderLookupRequest(BaseModel):
     order_number: str = Field(min_length=3, max_length=50)
     customer_email: EmailStr
+
+
+class GuestOrderClaimRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str | None = Field(default=None, min_length=3, max_length=50)
+    order_numbers: list[str] | None = Field(default=None, max_length=50)
+
+
+class GuestOrderClaimRejectedItem(BaseModel):
+    order_number: str
+    reason: str
+
+
+class GuestOrderClaimResponse(BaseModel):
+    claimed: list[MarketplaceOrderResponse] = []
+    already_claimed: list[MarketplaceOrderResponse] = []
+    rejected: list[GuestOrderClaimRejectedItem] = []

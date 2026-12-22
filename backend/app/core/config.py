@@ -14,6 +14,12 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 30
+    PASSWORD_MIN_LENGTH: int = 8
+    PASSWORD_MAX_LENGTH: int = 128
+    JWT_ISSUER: str | None = None
+    JWT_AUDIENCE: str | None = None
 
     CORS_ALLOWED_ORIGINS: list[str] = [
         "http://localhost:3000",
@@ -104,6 +110,10 @@ class Settings(BaseSettings):
         "HEALTH_RESERVATION_EXPIRY_STALE_SECONDS",
         "HEALTH_SETTLEMENT_AUDIT_STALE_SECONDS",
         "HEALTH_JOB_PRUNE_STALE_SECONDS",
+        "REFRESH_TOKEN_EXPIRE_DAYS",
+        "PASSWORD_RESET_TOKEN_EXPIRE_MINUTES",
+        "PASSWORD_MIN_LENGTH",
+        "PASSWORD_MAX_LENGTH",
     )
     @classmethod
     def validate_positive_int(cls, value: int) -> int:

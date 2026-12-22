@@ -42,6 +42,7 @@ from app.api.product_media import router as product_media_router
 from app.api.product_variants import router as product_variants_router
 from app.api.inventory import router as inventory_router
 from app.api.customers import router as customers_router
+from app.api.customer_addresses import router as customer_addresses_router
 from app.api.carts import router as carts_router
 from app.api.marketplace_orders import router as marketplace_orders_router
 from app.api.marketplace_payments import router as marketplace_payments_router
@@ -178,6 +179,7 @@ app.include_router(product_media_router)
 app.include_router(product_variants_router)
 app.include_router(inventory_router)
 app.include_router(customers_router)
+app.include_router(customer_addresses_router)
 app.include_router(carts_router)
 app.include_router(marketplace_orders_router)
 app.include_router(marketplace_payments_router)

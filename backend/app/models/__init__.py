@@ -1,5 +1,7 @@
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.models.refresh_token import RefreshToken
+from app.models.password_reset_token import PasswordResetToken
 from app.models.business import Business
 from app.models.business_membership import BusinessMembership
 from app.models.store import Store
@@ -13,6 +15,7 @@ from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
 from app.models.inventory_reservation import InventoryReservation
 from app.models.customer import Customer
+from app.models.customer_address import CustomerAddress
 from app.models.cart import Cart
 from app.models.cart_item import CartItem
 from app.models.order import Order
