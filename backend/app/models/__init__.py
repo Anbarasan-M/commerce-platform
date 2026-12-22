@@ -43,3 +43,4 @@ from app.models.payment_capture_conflict import PaymentCaptureConflict
 from app.models.payment_recovery_window import PaymentRecoveryWindow
 from app.models.admin_audit_outbox import AdminAuditOutbox
 from app.models.settlement_audit_outbox import SettlementAuditOutbox
+from app.models.notification_outbox import NotificationOutbox

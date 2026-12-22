@@ -84,6 +84,32 @@ class Settings(BaseSettings):
 
     METRICS_ENABLED: bool = True
 
+    # Notification & Email Provider (R6-1)
+    NOTIFICATION_ENCRYPTION_KEY: str | None = None
+    NOTIFICATION_WORKER_POLL_INTERVAL_SECONDS: float = 5.0
+    NOTIFICATION_WORKER_BATCH_SIZE: int = 50
+    NOTIFICATION_MAX_ATTEMPTS: int = 5
+    NOTIFICATION_LOCK_TTL_SECONDS: int = 120
+    NOTIFICATION_BASE_BACKOFF_SECONDS: int = 60
+    NOTIFICATION_MAX_BACKOFF_SECONDS: int = 3600
+    HEALTH_NOTIFICATION_STALE_SECONDS: int = 300
+
+    EMAIL_PROVIDER: str = "console"  # console | memory | smtp | http
+    EMAIL_FROM_ADDRESS: str = "no-reply@commerce-platform.local"
+    EMAIL_FROM_NAME: str = "Commerce Platform"
+    EMAIL_TIMEOUT_SECONDS: float = 10.0
+    EMAIL_APP_BASE_URL: str = "http://localhost:3000"
+
+    SMTP_HOST: str | None = None
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str | None = None
+    SMTP_PASSWORD: str | None = None
+    SMTP_USE_TLS: bool = True
+    SMTP_USE_SSL: bool = False
+
+    EMAIL_HTTP_ENDPOINT: str | None = None
+    EMAIL_HTTP_API_KEY: str | None = None
+
     @field_validator(
         "WEBHOOK_WORKER_POLL_INTERVAL_SECONDS",
         "RECONCILIATION_INTERVAL_SECONDS",
@@ -91,6 +117,8 @@ class Settings(BaseSettings):
         "SETTLEMENT_AUDIT_POLL_INTERVAL_SECONDS",
         "JOB_RUN_PRUNE_INTERVAL_SECONDS",
         "HEALTH_DB_TIMEOUT_SECONDS",
+        "NOTIFICATION_WORKER_POLL_INTERVAL_SECONDS",
+        "EMAIL_TIMEOUT_SECONDS",
     )
     @classmethod
     def validate_positive_float(cls, value: float) -> float:
@@ -114,6 +142,13 @@ class Settings(BaseSettings):
         "PASSWORD_RESET_TOKEN_EXPIRE_MINUTES",
         "PASSWORD_MIN_LENGTH",
         "PASSWORD_MAX_LENGTH",
+        "NOTIFICATION_WORKER_BATCH_SIZE",
+        "NOTIFICATION_MAX_ATTEMPTS",
+        "NOTIFICATION_LOCK_TTL_SECONDS",
+        "NOTIFICATION_BASE_BACKOFF_SECONDS",
+        "NOTIFICATION_MAX_BACKOFF_SECONDS",
+        "HEALTH_NOTIFICATION_STALE_SECONDS",
+        "SMTP_PORT",
     )
     @classmethod
     def validate_positive_int(cls, value: int) -> int:
