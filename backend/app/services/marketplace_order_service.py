@@ -27,7 +27,10 @@ from app.services.inventory_reservation_service import (
     release_reservations_for_seller_order,
 )
 from app.services.order_payment_service import (
+    LOCAL_CANCELLATION_FAILURE_REASON,
+    close_open_payments_on_locked_order,
     get_order_payment_coverage,
+    lock_order_payments_for_update,
     recalculate_order_payment_status,
 )
 
@@ -445,6 +448,7 @@ def cancel_customer_unpaid_order(
         order = db.execute(
             select(Order)
             .where(Order.id == order_id, Order.customer_id == customer_id)
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalar_one_or_none()
         if not order:
@@ -456,8 +460,22 @@ def cancel_customer_unpaid_order(
             select(SellerOrder)
             .where(SellerOrder.marketplace_order_id == order.id)
             .order_by(SellerOrder.id.asc())
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalars().all()
+
+        # Lock open Payments strictly before Inventory / InventoryReservation locks.
+        payments = lock_order_payments_for_update(db, order.id)
+        if recalculate_order_payment_status(db, order) != "unpaid":
+            raise ValueError("Only unpaid pending orders can be cancelled here")
+
+        close_open_payments_on_locked_order(
+            db,
+            order=order,
+            payments=payments,
+            failure_source="order_cancelled",
+            failure_reason=LOCAL_CANCELLATION_FAILURE_REASON,
+        )
 
         release_reservations_for_marketplace_order(
             db, order.id, release_status="released"
@@ -582,6 +600,7 @@ def update_seller_order_status(
         order = db.execute(
             select(Order)
             .where(Order.id == so_hint.marketplace_order_id)
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalar_one_or_none()
         if not order:
@@ -591,6 +610,7 @@ def update_seller_order_status(
             select(SellerOrder)
             .where(SellerOrder.marketplace_order_id == order.id)
             .order_by(SellerOrder.id.asc())
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalars().all()
         so = next((s for s in seller_orders if s.id == seller_order_id), None)
@@ -657,6 +677,24 @@ def update_seller_order_status(
             )
 
         if new_status == "cancelled":
+            will_cancel_entire_order = all(
+                (s.id == so.id or s.status == "cancelled")
+                for s in seller_orders
+            )
+            if will_cancel_entire_order:
+                # Canonical lock order: acquire Payment locks before Inventory /
+                # InventoryReservation locks only when full cancellation ends the
+                # unpaid marketplace order.
+                payments = lock_order_payments_for_update(db, order.id)
+                if recalculate_order_payment_status(db, order) == "unpaid":
+                    close_open_payments_on_locked_order(
+                        db,
+                        order=order,
+                        payments=payments,
+                        failure_source="order_cancelled",
+                        failure_reason=LOCAL_CANCELLATION_FAILURE_REASON,
+                    )
+
             release_reservations_for_seller_order(
                 db, so.id, release_status="released"
             )

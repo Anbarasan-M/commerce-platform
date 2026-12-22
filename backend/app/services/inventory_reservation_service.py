@@ -11,6 +11,12 @@ from app.models.inventory_reservation import InventoryReservation
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.seller_order import SellerOrder
+from app.services.order_payment_service import (
+    LOCAL_EXPIRY_FAILURE_REASON,
+    close_open_payments_on_locked_order,
+    lock_order_payments_for_update,
+    recalculate_order_payment_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +98,7 @@ def _release_reservations(
         select(Inventory)
         .where(Inventory.id.in_(inventory_ids))
         .order_by(Inventory.variant_id.asc())
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalars().all()
     inv_by_id = {inv.id: inv for inv in inventories}
@@ -101,6 +108,7 @@ def _release_reservations(
         select(InventoryReservation)
         .where(InventoryReservation.id.in_(reservation_ids))
         .order_by(InventoryReservation.id.asc())
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalars().all()
 
@@ -186,6 +194,7 @@ def ensure_reservations_for_marketplace_order(
         select(Inventory)
         .where(Inventory.id.in_(inventory_ids))
         .order_by(Inventory.variant_id.asc())
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalars().all()
     inv_by_id = {inv.id: inv for inv in inventories}
@@ -195,6 +204,7 @@ def ensure_reservations_for_marketplace_order(
         select(InventoryReservation)
         .where(InventoryReservation.id.in_(reservation_ids))
         .order_by(InventoryReservation.id.asc())
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalars().all()
 
@@ -456,9 +466,10 @@ def expire_stale_reservations(
     Expire stale unpaid inventory reservations without violating canonical lock order.
 
     Step 1: Read candidate marketplace_order_ids without acquiring row locks.
-    Step 2: For each order, lock Order -> SellerOrders -> Inventory -> InventoryReservations.
+    Step 2: For each order, lock Order -> SellerOrders (id ASC) -> Payments (id ASC)
+            -> Inventory (variant_id ASC) -> InventoryReservations (id ASC).
     """
-    cutoff = now or datetime.now(timezone.utc)
+    cutoff = _normalize_utc(now or datetime.now(timezone.utc))
     candidate_order_ids = (
         db.execute(
             select(InventoryReservation.marketplace_order_id)
@@ -483,6 +494,7 @@ def expire_stale_reservations(
             order = db.execute(
                 select(Order)
                 .where(Order.id == order_id)
+                .execution_options(populate_existing=True)
                 .with_for_update()
             ).scalar_one_or_none()
             if order is None:
@@ -493,6 +505,7 @@ def expire_stale_reservations(
                 select(SellerOrder)
                 .where(SellerOrder.marketplace_order_id == order.id)
                 .order_by(SellerOrder.id.asc())
+                .execution_options(populate_existing=True)
                 .with_for_update()
             ).scalars().all()
 
@@ -501,18 +514,33 @@ def expire_stale_reservations(
                 db.rollback()
                 continue
 
+            # Acquire Payment locks strictly before Inventory / InventoryReservation locks.
+            payments = lock_order_payments_for_update(db, order.id)
+            if recalculate_order_payment_status(db, order) != "unpaid":
+                db.rollback()
+                continue
+
             count = release_reservations_for_marketplace_order(
                 db, order.id, release_status="expired"
             )
             if count > 0:
+                close_open_payments_on_locked_order(
+                    db,
+                    order=order,
+                    payments=payments,
+                    failure_source="order_expired",
+                    failure_reason=LOCAL_EXPIRY_FAILURE_REASON,
+                    closed_at=cutoff,
+                )
                 for so in seller_orders:
                     if so.status == "pending":
                         so.status = "cancelled"
                 order.status = "cancelled"
                 expired_orders += 1
                 released_reservations += count
-
-            db.commit()
+                db.commit()
+            else:
+                db.rollback()
         except Exception:
             db.rollback()
             logger.exception(

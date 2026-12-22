@@ -98,13 +98,31 @@ def run_reconciliation_cycle(
         return {"skipped": True, "reason": "shutdown_requested"}
 
     db = session_factory()
+    lock_conn = None
     acquired = False
     cycle_id = f"recon-{uuid.uuid4().hex[:12]}"
     run_id = None
     run_started_at = None
     with correlation_scope(cycle_id):
         try:
-            acquired = try_acquire_reconciliation_lock(db, lock_id=lock_id)
+            # Pin PostgreSQL advisory locks to a dedicated non-committed connection
+            # so mid-cycle commits (job monitoring, per-item batch commits) never
+            # return the locking backend connection back to the QueuePool early.
+            if isinstance(db, Session) and _dialect_name(db) == "postgresql":
+                lock_conn = db.get_bind().connect()
+                acquired = bool(
+                    lock_conn.execute(
+                        text("SELECT pg_try_advisory_lock(:lock_id)"),
+                        {"lock_id": lock_id},
+                    ).scalar_one()
+                )
+                if not acquired:
+                    lock_conn.rollback()
+                    lock_conn.close()
+                    lock_conn = None
+            else:
+                acquired = try_acquire_reconciliation_lock(db, lock_id=lock_id)
+
             if not acquired:
                 logger.info(
                     "Skipping reconciliation cycle; advisory lock %s is held by another worker",
@@ -174,12 +192,27 @@ def run_reconciliation_cycle(
         finally:
             if acquired:
                 try:
-                    release_reconciliation_lock(db, lock_id=lock_id)
+                    if lock_conn is not None:
+                        lock_conn.execute(
+                            text("SELECT pg_advisory_unlock(:lock_id)"),
+                            {"lock_id": lock_id},
+                        )
+                    else:
+                        release_reconciliation_lock(db, lock_id=lock_id)
                 except Exception:
                     logger.exception(
                         "Failed to release reconciliation advisory lock %s",
                         lock_id,
                     )
+            if lock_conn is not None:
+                try:
+                    lock_conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    lock_conn.close()
+                except Exception:
+                    pass
             db.close()
 
 

@@ -14,6 +14,7 @@ from app.core.metrics import payments_captured_total
 from app.models.order import Order
 from app.models.payment import Payment
 from app.models.payment_capture_conflict import PaymentCaptureConflict
+from app.models.payment_recovery_window import PaymentRecoveryWindow
 from app.models.refund import Refund
 from app.models.seller_ledger_entry import SellerLedgerEntry
 from app.models.seller_order import SellerOrder
@@ -564,12 +565,29 @@ def handle_failed_payment(
     if payment.status in {"captured", "partially_refunded", "refunded"}:
         return False
 
-    payment.status = "failed"
-    if gateway_payment_id:
-        payment.provider_payment_id = gateway_payment_id
-    payment.failure_reason = failure_reason
-    if gateway_response is not None:
-        payment.gateway_response = gateway_response
+    # Preserve durable local-closure classification and failure_reason when a delayed
+    # gateway payment.failed webhook arrives after order expiry or cancellation.
+    has_closure_window = (
+        payment.status == "failed"
+        and db.execute(
+            select(PaymentRecoveryWindow.id)
+            .where(PaymentRecoveryWindow.payment_id == payment.id)
+            .limit(1)
+        ).scalar_one_or_none()
+        is not None
+    )
+    if has_closure_window:
+        if gateway_payment_id and not payment.provider_payment_id:
+            payment.provider_payment_id = gateway_payment_id
+        if gateway_response is not None:
+            payment.gateway_response = gateway_response
+    else:
+        payment.status = "failed"
+        if gateway_payment_id:
+            payment.provider_payment_id = gateway_payment_id
+        payment.failure_reason = failure_reason
+        if gateway_response is not None:
+            payment.gateway_response = gateway_response
 
     db.flush()
     recalculate_order_payment_status(db, order)
@@ -656,6 +674,23 @@ def _create_razorpay_order_for_locked_payment(
     db: Session,
     payment: Payment,
 ) -> dict:
+    order = db.execute(
+        select(Order)
+        .where(Order.id == payment.order_id)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if order is None:
+        raise ValueError("Associated order not found")
+
+    if order.status == "cancelled":
+        raise ValueError("Cannot pay for a cancelled order")
+
+    if order.status in {"shipped", "delivered"}:
+        raise ValueError("Cannot initiate payment for an already shipped order")
+
+    if order.payment_status == "paid":
+        raise ValueError("Order has already been paid")
+
     if payment.provider != "razorpay":
         raise ValueError("Unsupported payment provider")
 
@@ -1027,6 +1062,7 @@ def create_razorpay_order(
                 Payment.id == payment_id,
                 Payment.business_id == business_id,
             )
+            .execution_options(populate_existing=True)
             .with_for_update()
         ).scalar_one_or_none()
 
@@ -1168,7 +1204,9 @@ def create_marketplace_razorpay_order(
         else:
             raise ValueError("Authorization context missing")
 
-        payment = db.execute(stmt.with_for_update()).scalar_one_or_none()
+        payment = db.execute(
+            stmt.execution_options(populate_existing=True).with_for_update()
+        ).scalar_one_or_none()
         if not payment:
             raise ValueError("Payment not found")
 

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -15,7 +16,15 @@ def create_reconciliation_log(
     resulting_status: str | None,
     result: str,
     error: str | None = None,
+    created_at: datetime | None = None,
 ) -> ReconciliationLog:
+    kwargs: dict = {}
+    if created_at is not None:
+        if created_at.tzinfo is None:
+            kwargs["created_at"] = created_at.replace(tzinfo=timezone.utc)
+        else:
+            kwargs["created_at"] = created_at.astimezone(timezone.utc)
+
     log = ReconciliationLog(
         entity_type=entity_type,
         entity_id=entity_id,
@@ -25,6 +34,7 @@ def create_reconciliation_log(
         local_status_after=resulting_status,
         outcome=result,
         error_message=error,
+        **kwargs,
     )
     db.add(log)
     db.flush()

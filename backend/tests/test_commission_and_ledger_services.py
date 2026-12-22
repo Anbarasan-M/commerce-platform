@@ -508,3 +508,429 @@ def test_postgres_direct_sql_update_and_delete_on_ledger_rejected(
     finally:
         db.rollback()
         db.close()
+
+
+def _mk_in_memory_seller_order(
+    so_id: uuid.UUID,
+    total_amount: Decimal,
+    *,
+    currency: str = "INR",
+) -> SellerOrder:
+    return SellerOrder(
+        id=so_id,
+        marketplace_order_id=uuid.uuid4(),
+        seller_order_number=f"SO-{str(so_id)[-4:].upper()}",
+        business_id=uuid.uuid4(),
+        store_id=uuid.uuid4(),
+        currency=currency,
+        subtotal=total_amount,
+        shipping_fee=Decimal("0.00"),
+        discount_amount=Decimal("0.00"),
+        total_amount=total_amount,
+    )
+
+
+def test_gateway_fee_allocation_largest_remainder_edge_cases():
+    """Covers Increment 4D-6A Tests A through J."""
+    u1 = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    u2 = uuid.UUID("00000000-0000-0000-0000-000000000002")
+    u3 = uuid.UUID("00000000-0000-0000-0000-000000000003")
+    u4 = uuid.UUID("00000000-0000-0000-0000-000000000004")
+    u5 = uuid.UUID("00000000-0000-0000-0000-000000000005")
+
+    # Test A: 4 equal SellerOrders of 100.00 with total_gateway_fee = 0.02
+    # Must assign +0.01 to smallest two IDs and 0.00 to largest two IDs (never negative).
+    sos_4 = [_mk_in_memory_seller_order(uid, Decimal("100.00")) for uid in (u4, u2, u3, u1)]
+    alloc_a = allocate_gateway_fee_deterministically(sos_4, Decimal("0.02"))
+    assert alloc_a == {
+        u1: Decimal("0.01"),
+        u2: Decimal("0.01"),
+        u3: Decimal("0.00"),
+        u4: Decimal("0.00"),
+    }
+    assert sum(alloc_a.values()) == Decimal("0.02")
+    assert all(v >= Decimal("0.00") for v in alloc_a.values())
+
+    # Test B: Unequal totals producing distinct fractional remainders
+    # Weights: 100, 201, 302 (sum=603), fee=0.05 (5 paise):
+    # exact paise: 500/603=0 rem 500; 1005/603=1 rem 402; 1510/603=2 rem 304 -> sum base=3, rem=2 -> +1 to u1, u2
+    b1 = _mk_in_memory_seller_order(u1, Decimal("100.00"))
+    b2 = _mk_in_memory_seller_order(u2, Decimal("201.00"))
+    b3 = _mk_in_memory_seller_order(u3, Decimal("302.00"))
+    alloc_b = allocate_gateway_fee_deterministically([b3, b1, b2], Decimal("0.05"))
+    assert alloc_b == {
+        u1: Decimal("0.01"),
+        u2: Decimal("0.02"),
+        u3: Decimal("0.02"),
+    }
+    assert sum(alloc_b.values()) == Decimal("0.05")
+
+    # Test C: Fee smaller than seller count (5 SellerOrders of 100.00, fee = 0.02)
+    sos_5 = [_mk_in_memory_seller_order(uid, Decimal("100.00")) for uid in (u5, u3, u1, u4, u2)]
+    alloc_c = allocate_gateway_fee_deterministically(sos_5, Decimal("0.02"))
+    assert alloc_c == {
+        u1: Decimal("0.01"),
+        u2: Decimal("0.01"),
+        u3: Decimal("0.00"),
+        u4: Decimal("0.00"),
+        u5: Decimal("0.00"),
+    }
+    assert sum(alloc_c.values()) == Decimal("0.02")
+
+    # Test D: Zero fee
+    alloc_d = allocate_gateway_fee_deterministically(sos_4, Decimal("0.00"))
+    assert all(v == Decimal("0.00") for v in alloc_d.values())
+    assert sum(alloc_d.values()) == Decimal("0.00")
+
+    # Test E: Single SellerOrder receives 100%
+    alloc_e = allocate_gateway_fee_deterministically(
+        [_mk_in_memory_seller_order(u1, Decimal("250.00"))], Decimal("5.73")
+    )
+    assert alloc_e == {u1: Decimal("5.73")}
+
+    # Test F: Negative fee, float fee, sub-minor fee, negative weight, mixed/non-2-decimal currency rejected
+    with pytest.raises(ValueError, match="negative"):
+        allocate_gateway_fee_deterministically(sos_4, Decimal("-0.01"))
+    with pytest.raises(TypeError, match="Decimal"):
+        allocate_gateway_fee_deterministically(sos_4, 0.02)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="two-decimal"):
+        allocate_gateway_fee_deterministically(sos_4, Decimal("0.025"))
+    with pytest.raises(ValueError, match="negative"):
+        allocate_gateway_fee_deterministically(
+            [_mk_in_memory_seller_order(u1, Decimal("-10.00"))], Decimal("0.00")
+        )
+    with pytest.raises(ValueError, match="mixed currencies"):
+        allocate_gateway_fee_deterministically(
+            [
+                _mk_in_memory_seller_order(u1, Decimal("100.00"), currency="INR"),
+                _mk_in_memory_seller_order(u2, Decimal("100.00"), currency="USD"),
+            ],
+            Decimal("1.00"),
+        )
+    with pytest.raises(ValueError, match="non-two-decimal"):
+        allocate_gateway_fee_deterministically(
+            [_mk_in_memory_seller_order(u1, Decimal("100.00"), currency="JPY")],
+            Decimal("1.00"),
+        )
+
+    # Test G: Empty list & Zero weights
+    # - Empty sellers + zero fee -> {}
+    assert allocate_gateway_fee_deterministically([], Decimal("0.00")) == {}
+    # - Empty sellers + positive fee -> explicit ValueError
+    with pytest.raises(ValueError, match="empty SellerOrder list"):
+        allocate_gateway_fee_deterministically([], Decimal("0.05"))
+
+    # - All-zero weights + zero fee -> zero allocations
+    zero_sos = [_mk_in_memory_seller_order(uid, Decimal("0.00")) for uid in (u3, u1, u2)]
+    assert allocate_gateway_fee_deterministically(zero_sos, Decimal("0.00")) == {
+        u1: Decimal("0.00"),
+        u2: Decimal("0.00"),
+        u3: Decimal("0.00"),
+    }
+    # - All-zero weights + positive fee (multi-seller and single-seller) -> explicit ValueError
+    with pytest.raises(ValueError, match="all SellerOrder totals are zero"):
+        allocate_gateway_fee_deterministically(zero_sos, Decimal("0.05"))
+    with pytest.raises(ValueError, match="all SellerOrder totals are zero"):
+        allocate_gateway_fee_deterministically(
+            [_mk_in_memory_seller_order(u1, Decimal("0.00"))], Decimal("0.01")
+        )
+
+    # - Mixed zero + positive weights -> preserves largest-remainder, zero-weight stays 0.00
+    mixed_zero = [
+        _mk_in_memory_seller_order(u1, Decimal("0.00")),
+        _mk_in_memory_seller_order(u2, Decimal("100.00")),
+        _mk_in_memory_seller_order(u3, Decimal("100.00")),
+    ]
+    alloc_g_mixed = allocate_gateway_fee_deterministically(mixed_zero, Decimal("0.03"))
+    assert alloc_g_mixed == {
+        u1: Decimal("0.00"),
+        u2: Decimal("0.02"),
+        u3: Decimal("0.01"),
+    }
+    mixed_zero_tail = [
+        _mk_in_memory_seller_order(u1, Decimal("0.00")),
+        _mk_in_memory_seller_order(u2, Decimal("0.00")),
+        _mk_in_memory_seller_order(u3, Decimal("100.00")),
+    ]
+    assert allocate_gateway_fee_deterministically(mixed_zero_tail, Decimal("0.05")) == {
+        u1: Decimal("0.00"),
+        u2: Decimal("0.00"),
+        u3: Decimal("0.05"),
+    }
+
+    # Test H: Order-independent determinism across reversed / shuffled orderings
+    import itertools
+
+    ref = allocate_gateway_fee_deterministically([b1, b2, b3], Decimal("1.01"))
+    for perm in itertools.permutations([b1, b2, b3]):
+        assert allocate_gateway_fee_deterministically(list(perm), Decimal("1.01")) == ref
+
+    # Test I: Numeric(12, 2) extreme large values without float precision drift
+    big_1 = _mk_in_memory_seller_order(u1, Decimal("9999999999.99"))
+    big_2 = _mk_in_memory_seller_order(u2, Decimal("9999999999.99"))
+    big_3 = _mk_in_memory_seller_order(u3, Decimal("0.01"))
+    alloc_big = allocate_gateway_fee_deterministically(
+        [big_1, big_2, big_3], Decimal("9999999999.99")
+    )
+    assert sum(alloc_big.values()) == Decimal("9999999999.99")
+    assert all(v >= Decimal("0.00") for v in alloc_big.values())
+
+    # Test J: Systematic invariants across varied counts, skewed weights, and fees
+    ids = [uuid.UUID(f"00000000-0000-0000-0000-0000000000{i:02d}") for i in range(1, 8)]
+    test_fees = [Decimal("0.00"), Decimal("0.01"), Decimal("0.02"), Decimal("0.03"), Decimal("0.07"), Decimal("1.99"), Decimal("103.00")]
+    weight_sets = [
+        [Decimal("100.00")] * 4,
+        [Decimal("100.00")] * 7,
+        [Decimal("0.01"), Decimal("0.01"), Decimal("99.98"), Decimal("500.00")],
+        [Decimal("33.33"), Decimal("33.33"), Decimal("33.34")],
+        [Decimal("0.00"), Decimal("19.99"), Decimal("0.01"), Decimal("80.00")],
+    ]
+    for weights in weight_sets:
+        sos = [_mk_in_memory_seller_order(ids[idx], w) for idx, w in enumerate(weights)]
+        for fee in test_fees:
+            alloc = allocate_gateway_fee_deterministically(sos, fee)
+            assert sum(alloc.values()) == fee
+            assert all(amount >= Decimal("0.00") for amount in alloc.values())
+
+
+def test_postgres_gateway_fee_largest_remainder_payment_capture_integration(
+    monkeypatch, pg_isolated_session_factory
+):
+    """
+    Covers Test K on isolated PostgreSQL with ck_seller_order_gateway_fee_non_negative
+    and trg_seller_ledger_entries_immutable active:
+      - 4 equal ₹100.00 SellerOrders under one parent marketplace Order (₹400.00).
+      - Captures payment with razorpay fee = 2 paise (₹0.02).
+      - Before 4D-6A this failed with negative fee allocation (-0.01); after 4D-6A it succeeds,
+        allocating 0.01 to the two smallest SellerOrder IDs and 0.00 to the other two,
+        and posts exact immutable gateway_fee ledger entries summing to -0.02.
+    """
+    from app.models.commission_rule import CommissionRule
+    from app.models.user import User
+    from app.models.user_role import UserRole
+    from app.services.payment_service import verify_marketplace_payment
+
+    _, SessionLocal = pg_isolated_session_factory
+    setup_db = SessionLocal()
+
+    try:
+        uid = uuid.uuid4().hex[:8]
+        admin = User(
+            first_name="PG",
+            last_name="AdminFee",
+            email=f"pg-adm-fee-{uid}@example.com",
+            password_hash="h",
+            is_active=True,
+        )
+        setup_db.add(admin)
+        setup_db.flush()
+        setup_db.add(UserRole(user_id=admin.id, role="MARKETPLACE_ADMIN"))
+        setup_db.flush()
+
+        if (
+            setup_db.execute(
+                select(CommissionRule).where(
+                    CommissionRule.business_id.is_(None),
+                    CommissionRule.is_active.is_(True),
+                )
+            ).scalar_one_or_none()
+            is None
+        ):
+            setup_db.add(
+                CommissionRule(
+                    business_id=None,
+                    rate=Decimal("0.1000"),
+                    is_active=True,
+                    created_by_user_id=admin.id,
+                )
+            )
+            setup_db.flush()
+
+        cart = Cart(
+            business_id=None,
+            store_id=None,
+            session_id=uuid.uuid4(),
+            status="converted",
+            expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+        setup_db.add(cart)
+        setup_db.flush()
+
+        order = Order(
+            order_number=f"ORD-FEE-{uid}".upper(),
+            business_id=None,
+            store_id=None,
+            cart_id=cart.id,
+            customer_name="Fee Buyer",
+            customer_email=f"fee.buyer.{uid}@example.com",
+            customer_phone="+919999999998",
+            shipping_address={
+                "address_line_1": "MG Rd",
+                "city": "BLR",
+                "state": "KA",
+                "postal_code": "560001",
+                "country_code": "IN",
+            },
+            currency="INR",
+            subtotal=Decimal("400.00"),
+            shipping_fee=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            total_amount=Decimal("400.00"),
+            status="pending",
+            payment_status="unpaid",
+            refund_status="none",
+        )
+        setup_db.add(order)
+        setup_db.flush()
+
+        so_ids: list[uuid.UUID] = []
+        biz_ids: list[uuid.UUID] = []
+        for idx in range(4):
+            biz = Business(
+                name=f"FeeBiz{idx} {uid}",
+                slug=f"feebiz-{idx}-{uid}",
+                business_type="retail",
+                currency="INR",
+                status="active",
+                approval_status="approved",
+            )
+            setup_db.add(biz)
+            setup_db.flush()
+            st = Store(
+                business_id=biz.id,
+                name=f"FeeStore{idx} {uid}",
+                slug=f"feestore-{idx}-{uid}",
+                status="active",
+            )
+            setup_db.add(st)
+            setup_db.flush()
+            so = SellerOrder(
+                marketplace_order_id=order.id,
+                seller_order_number=f"SO-FEE-{idx}-{uid}".upper(),
+                business_id=biz.id,
+                store_id=st.id,
+                currency="INR",
+                subtotal=Decimal("100.00"),
+                shipping_fee=Decimal("0.00"),
+                discount_amount=Decimal("0.00"),
+                total_amount=Decimal("100.00"),
+                status="pending",
+            )
+            setup_db.add(so)
+            setup_db.flush()
+            so_ids.append(so.id)
+            biz_ids.append(biz.id)
+
+        rzp_order_id = f"order_fee_{uid}"
+        rzp_pay_id = f"pay_fee_{uid}"
+        payment = Payment(
+            order_id=order.id,
+            business_id=None,
+            store_id=None,
+            payment_number=f"PAY-FEE-{uid}".upper(),
+            provider="razorpay",
+            provider_order_id=rzp_order_id,
+            amount=Decimal("400.00"),
+            currency="INR",
+            status="initiated",
+        )
+        setup_db.add(payment)
+        setup_db.commit()
+
+        payment_id = payment.id
+        order_number = order.order_number
+        guest_email = order.customer_email
+    finally:
+        setup_db.close()
+
+    gw_payload = {
+        "id": rzp_pay_id,
+        "order_id": rzp_order_id,
+        "amount": 40000,
+        "currency": "INR",
+        "status": "captured",
+        "method": "upi",
+        "captured": True,
+        "fee": 2,  # ₹0.02 total fee across 4 equal ₹100.00 SellerOrders
+    }
+    monkeypatch.setattr(
+        "app.services.payment_service.verify_razorpay_signature",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.services.payment_service.fetch_razorpay_payment",
+        lambda pid: gw_payload,
+    )
+
+    cap_db = SessionLocal()
+    try:
+        verified = verify_marketplace_payment(
+            cap_db,
+            payment_id=payment_id,
+            razorpay_payment_id=rzp_pay_id,
+            razorpay_order_id=rzp_order_id,
+            razorpay_signature="valid_sig",
+            guest_order_number=order_number,
+            guest_email=guest_email,
+        )
+        assert verified.status == "captured"
+        # Idempotent replay preserves snapshots and does not alter fees/ledger
+        replayed = verify_marketplace_payment(
+            cap_db,
+            payment_id=payment_id,
+            razorpay_payment_id=rzp_pay_id,
+            razorpay_order_id=rzp_order_id,
+            razorpay_signature="valid_sig",
+            guest_order_number=order_number,
+            guest_email=guest_email,
+        )
+        assert replayed.status == "captured"
+    finally:
+        cap_db.close()
+
+    ver_db = SessionLocal()
+    try:
+        sorted_sos = (
+            ver_db.execute(
+                select(SellerOrder)
+                .where(SellerOrder.id.in_(so_ids))
+                .order_by(SellerOrder.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        assert [so.gateway_fee_amount for so in sorted_sos] == [
+            Decimal("0.01"),
+            Decimal("0.01"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+        ]
+        assert sum(so.gateway_fee_amount for so in sorted_sos) == Decimal("0.02")
+        assert [so.net_seller_amount for so in sorted_sos] == [
+            Decimal("89.99"),
+            Decimal("89.99"),
+            Decimal("90.00"),
+            Decimal("90.00"),
+        ]
+
+        gw_entries = (
+            ver_db.execute(
+                select(SellerLedgerEntry)
+                .where(
+                    SellerLedgerEntry.payment_id == payment_id,
+                    SellerLedgerEntry.entry_type == "gateway_fee",
+                )
+                .order_by(SellerLedgerEntry.seller_order_id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        assert len(gw_entries) == 2
+        assert all(e.amount == Decimal("-0.01") for e in gw_entries)
+        assert sum(e.amount for e in gw_entries) == Decimal("-0.02")
+        assert [e.seller_order_id for e in gw_entries] == [
+            sorted_sos[0].id,
+            sorted_sos[1].id,
+        ]
+    finally:
+        ver_db.close()

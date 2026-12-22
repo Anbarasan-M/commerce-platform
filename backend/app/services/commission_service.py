@@ -11,6 +11,39 @@ from app.models.user import User
 
 MONEY_QUANT = Decimal("0.01")
 RATE_QUANT = Decimal("0.0001")
+TWO_DECIMAL_SCALE = 2
+
+# All financial columns use Numeric(12, 2) and RAZORPAY minor units of 100 per major unit;
+# reject known ISO-4217 zero- or three-decimal currencies so minor-unit math cannot mis-scale.
+_NON_TWO_DECIMAL_CURRENCIES = frozenset(
+    {
+        "BHD",
+        "BIF",
+        "CLF",
+        "CLP",
+        "DJF",
+        "GNF",
+        "IQD",
+        "ISK",
+        "JOD",
+        "JPY",
+        "KMF",
+        "KRW",
+        "KWD",
+        "LYD",
+        "OMR",
+        "PYG",
+        "RWF",
+        "TND",
+        "UGX",
+        "UYI",
+        "VND",
+        "VUV",
+        "XAF",
+        "XOF",
+        "XPF",
+    }
+)
 
 
 def _require_decimal(value: Decimal, field_name: str) -> Decimal:
@@ -280,59 +313,136 @@ def snapshot_seller_order_commission(
     return seller_order
 
 
+def _extract_weight_decimal(raw_weight: object) -> Decimal:
+    if raw_weight is None or isinstance(raw_weight, (bool, float)):
+        raise TypeError("SellerOrder total_amount must be a Decimal, never float")
+    weight = raw_weight if isinstance(raw_weight, Decimal) else Decimal(str(raw_weight))
+    if not weight.is_finite():
+        raise ValueError("SellerOrder allocation weight must be finite")
+    if weight < Decimal("0.00"):
+        raise ValueError("SellerOrder allocation weight cannot be negative")
+    return weight
+
+
+def _decimal_to_scaled_int(value: Decimal, target_scale: int) -> int:
+    """Convert a finite Decimal exactly into integer units at 10**(-target_scale)."""
+    tup = value.as_tuple()
+    digits_int = int("".join(str(d) for d in tup.digits)) if tup.digits else 0
+    if tup.sign:
+        digits_int = -digits_int
+    exp = tup.exponent
+    if not isinstance(exp, int):
+        raise ValueError("Decimal value must be finite")
+    shift = exp + target_scale
+    if shift < 0:
+        raise ValueError(f"Decimal precision exceeds scale {target_scale}")
+    return digits_int * (10**shift)
+
+
 def allocate_gateway_fee_deterministically(
     seller_orders: list[SellerOrder],
     total_gateway_fee: Decimal,
 ) -> dict[UUID, Decimal]:
     """
     Deterministically allocate an actual captured gateway fee across SellerOrders
-    proportionally by total_amount (using Decimal ROUND_HALF_UP).
+    proportionally by total_amount using the two-decimal minor-unit largest-remainder method.
 
-    Any rounding remainder is assigned to the SellerOrder with the largest
-    total_amount (tie-broken by SellerOrder.id ASC) so allocations sum exactly
-    to total_gateway_fee.
+    Currency invariant:
+      All platform monetary fields use Numeric(12, 2) / MONEY_QUANT = Decimal("0.01")
+      (100 minor units per major currency unit, e.g., paise for INR). Known non-two-decimal
+      ISO currencies and sub-minor-unit fees are rejected explicitly.
+
+    Algorithm:
+      1. Validate finite non-negative fee aligned to 0.01 and non-negative SellerOrder weights.
+      2. Compute each SellerOrder's base share rounded down (ROUND_DOWN via exact integer
+         floor division in minor units) so sum(base_shares) <= total_gateway_fee.
+      3. Distribute the exact remaining minor units (+0.01 each) in descending order of exact
+         fractional remainder, resolving equal remainders deterministically by SellerOrder.id ASC.
+
+    Guarantees non-negative allocations summing strictly to total_gateway_fee under all valid
+    inputs (including tiny fees across many equal SellerOrders and Numeric(12, 2) extremes).
     """
-    fee = _require_decimal(total_gateway_fee, "total_gateway_fee").quantize(
-        MONEY_QUANT, rounding=ROUND_HALF_UP
-    )
-    if fee < Decimal("0.00"):
+    raw_fee = _require_decimal(total_gateway_fee, "total_gateway_fee")
+    if not raw_fee.is_finite():
+        raise ValueError("total_gateway_fee must be finite")
+    if raw_fee < Decimal("0.00"):
         raise ValueError("total_gateway_fee cannot be negative")
+
+    fee = raw_fee.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+    if fee != raw_fee:
+        raise ValueError(
+            "total_gateway_fee must conform to two-decimal minor currency units (0.01)"
+        )
+
     if not seller_orders:
+        if fee > Decimal("0.00"):
+            raise ValueError(
+                "Cannot allocate a positive gateway fee across an empty SellerOrder list"
+            )
         return {}
 
     ordered = sorted(seller_orders, key=lambda so: so.id)
-    if fee == Decimal("0.00"):
-        return {so.id: Decimal("0.00") for so in ordered}
+    if len({so.id for so in ordered}) != len(ordered):
+        raise ValueError("Duplicate SellerOrder ID in fee allocation")
 
-    currencies = {so.currency.upper() for so in ordered}
+    currencies: set[str] = set()
+    for so in ordered:
+        cur = (so.currency or "").strip().upper()
+        if len(cur) != 3:
+            raise ValueError("SellerOrder currency must be a 3-letter ISO code")
+        if cur in _NON_TWO_DECIMAL_CURRENCIES:
+            raise ValueError(
+                f"Unsupported non-two-decimal currency '{cur}' for Numeric(12, 2) fee allocation"
+            )
+        currencies.add(cur)
     if len(currencies) > 1:
         raise ValueError("Cannot allocate gateway fee across mixed currencies")
 
-    total_order_amount = sum(
-        (Decimal(str(so.total_amount)) for so in ordered), Decimal("0.00")
-    )
-    if total_order_amount <= Decimal("0.00"):
-        allocations = {so.id: Decimal("0.00") for so in ordered}
-        allocations[ordered[0].id] = fee
-        return allocations
+    weights = [(so, _extract_weight_decimal(so.total_amount)) for so in ordered]
 
-    allocations: dict[UUID, Decimal] = {}
-    allocated_sum = Decimal("0.00")
-    for so in ordered:
-        share = (
-            fee * Decimal(str(so.total_amount)) / total_order_amount
-        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
-        allocations[so.id] = share
-        allocated_sum += share
+    if fee == Decimal("0.00"):
+        return {so.id: Decimal("0.00") for so in ordered}
 
-    remainder = (fee - allocated_sum).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
-    if remainder != Decimal("0.00"):
-        target = max(
-            ordered,
-            key=lambda so: (Decimal(str(so.total_amount)), so.id),
+    total_weight = sum((w for _, w in weights), Decimal("0.00"))
+    if total_weight <= Decimal("0.00"):
+        raise ValueError(
+            "Cannot allocate a positive gateway fee when all SellerOrder totals are zero"
         )
-        allocations[target.id] = (allocations[target.id] + remainder).quantize(
+
+    if len(ordered) == 1:
+        return {ordered[0].id: fee}
+
+    fee_minor = _decimal_to_scaled_int(fee, TWO_DECIMAL_SCALE)
+    max_weight_scale = max(
+        max(0, -w.as_tuple().exponent) for _, w in weights
+    )
+    scaled_weights = [
+        (so, _decimal_to_scaled_int(w, max_weight_scale))
+        for so, w in weights
+    ]
+    total_weight_scaled = sum(w_int for _, w_int in scaled_weights)
+
+    alloc_minor: dict[UUID, int] = {}
+    rem_entries: list[tuple[int, UUID]] = []
+    allocated_minor_sum = 0
+
+    for so, w_int in scaled_weights:
+        if w_int == 0:
+            alloc_minor[so.id] = 0
+            continue
+        base_minor, rem_num = divmod(fee_minor * w_int, total_weight_scaled)
+        alloc_minor[so.id] = base_minor
+        allocated_minor_sum += base_minor
+        rem_entries.append((rem_num, so.id))
+
+    remaining_minor = fee_minor - allocated_minor_sum
+    rem_entries.sort(key=lambda item: (-item[0], item[1]))
+    for _, target_id in rem_entries[:remaining_minor]:
+        alloc_minor[target_id] += 1
+
+    return {
+        so.id: Decimal(alloc_minor[so.id]).scaleb(-TWO_DECIMAL_SCALE).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
         )
-
-    return allocations
+        for so in ordered
+    }
