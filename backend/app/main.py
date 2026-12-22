@@ -25,6 +25,7 @@ from app.api.admin_payment_capture_conflicts import (
 )
 from app.api.admin_refunds import router as admin_refunds_router
 from app.api.admin_returns import router as admin_returns_router
+from app.api.admin_settlements import router as admin_settlements_router
 from app.api.marketplace_catalog import router as marketplace_catalog_router
 from app.api.marketplace_customers import router as marketplace_customers_router
 from app.api.marketplace_carts import router as marketplace_carts_router
@@ -41,6 +42,7 @@ from app.api.carts import router as carts_router
 from app.api.marketplace_orders import router as marketplace_orders_router
 from app.api.marketplace_payments import router as marketplace_payments_router
 from app.api.seller_orders import router as seller_orders_router
+from app.api.seller_settlements import router as seller_settlements_router
 from app.api import orders
 from app.api.payments import router as payments_router
 from app.api.payment_webhooks import router as payment_webhooks_router
@@ -155,6 +157,7 @@ app.include_router(admin_categories_router)
 app.include_router(admin_refunds_router)
 app.include_router(admin_payment_capture_conflicts_router)
 app.include_router(admin_returns_router)
+app.include_router(admin_settlements_router)
 app.include_router(marketplace_catalog_router)
 app.include_router(marketplace_customers_router)
 app.include_router(marketplace_carts_router)
@@ -171,6 +174,7 @@ app.include_router(carts_router)
 app.include_router(marketplace_orders_router)
 app.include_router(marketplace_payments_router)
 app.include_router(seller_orders_router)
+app.include_router(seller_settlements_router)
 app.include_router(orders.router)
 app.include_router(payments_router)
 app.include_router(payment_webhooks_router)

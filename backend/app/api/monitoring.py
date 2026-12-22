@@ -11,6 +11,7 @@ from app.models.user import User
 from app.services.job_monitoring_service import (
     get_recent_job_failures,
     get_reconciliation_monitoring_stats,
+    get_settlement_audit_monitoring_stats,
     get_webhook_monitoring_stats,
     get_worker_execution_status,
 )
@@ -44,6 +45,15 @@ def reconciliation_monitoring_stats(
 ):
     """Return payment and refund reconciliation statistics."""
     return get_reconciliation_monitoring_stats(db)
+
+
+@router.get("/settlement-audit")
+def settlement_audit_monitoring_stats(
+    _: User = Depends(require_operational_access),
+    db: Session = Depends(get_db),
+):
+    """Return SettlementAuditOutbox queue, retry, lease, and failure statistics."""
+    return get_settlement_audit_monitoring_stats(db)
 
 
 @router.get("/workers")

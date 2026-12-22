@@ -28,6 +28,13 @@ SETTLEMENT_AUDIT_ACTION_TYPES = (
     "seller_adjustment",
 )
 
+SETTLEMENT_AUDIT_OUTBOX_STATUSES = (
+    "pending",
+    "processing",
+    "delivered",
+    "failed",
+)
+
 
 class SettlementAuditOutbox(Base):
     """
@@ -53,9 +60,21 @@ class SettlementAuditOutbox(Base):
             "'settlement_pay', 'settlement_fail', 'settlement_reverse', 'seller_adjustment')",
             name="ck_settlement_audit_outbox_action_type_valid",
         ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'delivered', 'failed')",
+            name="ck_settlement_audit_outbox_status_valid",
+        ),
         Index(
             "ix_settlement_audit_outbox_pending",
             "delivered_at",
+            "occurred_at",
+            "id",
+        ),
+        Index(
+            "ix_settlement_audit_outbox_worker_due",
+            "status",
+            "next_retry_at",
+            "locked_until",
             "occurred_at",
             "id",
         ),
@@ -153,6 +172,13 @@ class SettlementAuditOutbox(Base):
         server_default=func.now(),
     )
 
+    status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+
     delivered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -163,6 +189,21 @@ class SettlementAuditOutbox(Base):
         nullable=False,
         default=0,
         server_default=text("0"),
+    )
+
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    lease_token: Mapped[str | None] = mapped_column(
+        String(120),
+        nullable=True,
     )
 
     last_error: Mapped[str | None] = mapped_column(

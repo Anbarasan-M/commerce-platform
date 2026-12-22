@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.metrics import payments_captured_total
+from app.models.business import Business
 from app.models.order import Order
 from app.models.payment import Payment
 from app.models.payment_capture_conflict import PaymentCaptureConflict
@@ -433,6 +434,15 @@ def finalize_captured_payment(
             raise ValueError("Another payment has already been captured")
         # Ensure ledger entries and order payment status remain consistent (idempotent no-op).
         if order.business_id is None and seller_orders:
+            biz_ids = sorted({so.business_id for so in seller_orders})
+            if biz_ids:
+                db.execute(
+                    select(Business)
+                    .where(Business.id.in_(biz_ids))
+                    .order_by(Business.id.asc())
+                    .execution_options(populate_existing=True)
+                    .with_for_update()
+                ).scalars().all()
             for so in sorted(seller_orders, key=lambda s: s.id):
                 snapshot_seller_order_commission(db, so)
                 post_seller_order_capture_entries(
@@ -526,6 +536,17 @@ def finalize_captured_payment(
     # allocate actual captured gateway fees, and post immutable seller ledger entries.
     if order.business_id is None and seller_orders:
         ordered_sos = sorted(seller_orders, key=lambda s: s.id)
+        # Lock all affected seller Businesses in ascending ID order prior to ledger writes
+        # so multi-seller captures serialize deadlock-free against settlements and one another.
+        biz_ids = sorted({so.business_id for so in ordered_sos})
+        if biz_ids:
+            db.execute(
+                select(Business)
+                .where(Business.id.in_(biz_ids))
+                .order_by(Business.id.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            ).scalars().all()
         total_gw_fee = _extract_gateway_fee_decimal(gateway_payment)
         fee_allocations = allocate_gateway_fee_deterministically(
             ordered_sos, total_gw_fee

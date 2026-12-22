@@ -15,8 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.business import Business
-from app.models.seller_ledger_entry import SellerLedgerEntry
+from app.models.seller_ledger_entry import LEDGER_ENTRY_TYPES, SellerLedgerEntry
+from app.models.seller_order import SellerOrder
 from app.models.seller_settlement import (
+    SETTLEMENT_STATUSES,
     SellerSettlement,
     SellerSettlementItem,
     normalize_payout_reference,
@@ -30,6 +32,7 @@ from app.services.ledger_service import (
     get_seller_balance,
     post_ledger_entry,
 )
+from app.services.pagination import apply_sorting, paginate_select
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +251,12 @@ def _enqueue_settlement_audit_outbox_in_tx(
         "sanitized_metadata": _serialize_metadata_safe(sanitized_metadata),
         "occurred_at": ts,
         "created_at": ts,
+        "status": "pending",
         "delivered_at": None,
         "attempt_count": 0,
+        "next_retry_at": None,
+        "locked_until": None,
+        "lease_token": None,
         "last_error": None,
     }
 
@@ -783,7 +790,7 @@ def preview_seller_settlement(
     }
 
 
-def create_seller_settlement(
+def create_seller_settlement_with_status(
     db: Session,
     *,
     business_id: UUID,
@@ -792,9 +799,10 @@ def create_seller_settlement(
     currency: str | None = None,
     ledger_entry_ids: Sequence[UUID] | None = None,
     notes: str | None = None,
-) -> SellerSettlement:
+) -> tuple[SellerSettlement, bool]:
     """
-    Atomically create a pending SellerSettlement claiming eligible unsettled ledger entries.
+    Atomically create a pending SellerSettlement claiming eligible unsettled ledger entries,
+    returning `(settlement, created)` where `created=False` indicates an idempotent replay.
 
     Lock order:
       Business -> SellerSettlement (idempotency check) -> SellerLedgerEntry (id ASC)
@@ -874,7 +882,7 @@ def create_seller_settlement(
                     )
             db.commit()
             db.refresh(existing)
-            return existing
+            return existing, False
 
         # 3. Query active claimed ledger entries & lock all eligible ledger entries in id ASC order.
         active_claimed_subq = (
@@ -1011,7 +1019,7 @@ def create_seller_settlement(
         )
         db.commit()
         db.refresh(settlement)
-        return settlement
+        return settlement, True
 
     except (
         SettlementValidationError,
@@ -1040,6 +1048,29 @@ def create_seller_settlement(
     except Exception:
         db.rollback()
         raise
+
+
+def create_seller_settlement(
+    db: Session,
+    *,
+    business_id: UUID,
+    actor_user: User,
+    idempotency_key: str,
+    currency: str | None = None,
+    ledger_entry_ids: Sequence[UUID] | None = None,
+    notes: str | None = None,
+) -> SellerSettlement:
+    """Create (or idempotently replay) a pending SellerSettlement and return the settlement row."""
+    settlement, _ = create_seller_settlement_with_status(
+        db,
+        business_id=business_id,
+        actor_user=actor_user,
+        idempotency_key=idempotency_key,
+        currency=currency,
+        ledger_entry_ids=ledger_entry_ids,
+        notes=notes,
+    )
+    return settlement
 
 
 def approve_seller_settlement(
@@ -1103,6 +1134,18 @@ def approve_seller_settlement(
             )
 
         _validate_settled_items_and_entries(settlement, items, entries)
+
+        balance = get_seller_balance(
+            db,
+            business_id=settlement.business_id,
+            currency=settlement.currency,
+        )
+        if balance["available_unsettled_balance"] < Decimal("0.00"):
+            raise SettlementStateError(
+                f"Cannot approve settlement while seller has negative available unsettled balance "
+                f"({balance['available_unsettled_balance']} {settlement.currency}); "
+                "fail this settlement so unsettled debits carry forward into a recomputed batch"
+            )
 
         ts = datetime.now(timezone.utc)
         settlement.status = "approved"
@@ -1394,6 +1437,18 @@ def mark_seller_settlement_paid(
 
         _validate_settled_items_and_entries(settlement, items, entries)
 
+        balance = get_seller_balance(
+            db,
+            business_id=settlement.business_id,
+            currency=settlement.currency,
+        )
+        if balance["available_unsettled_balance"] < Decimal("0.00"):
+            raise SettlementStateError(
+                f"Cannot mark settlement paid while seller has negative available unsettled balance "
+                f"({balance['available_unsettled_balance']} {settlement.currency}); "
+                "fail this settlement so unsettled debits carry forward into a recomputed batch"
+            )
+
         # Check global payout reference uniqueness prior to flushing.
         conflicting_id = db.execute(
             select(SellerSettlement.id)
@@ -1619,7 +1674,7 @@ def reverse_paid_settlement_via_adjustment(
         raise
 
 
-def record_settlement_correction_adjustment(
+def record_settlement_correction_adjustment_with_status(
     db: Session,
     *,
     business_id: UUID,
@@ -1631,11 +1686,11 @@ def record_settlement_correction_adjustment(
     seller_order_id: UUID | None = None,
     reference_id: UUID | None = None,
     idempotency_key: str | None = None,
-) -> SellerLedgerEntry:
+) -> tuple[SellerLedgerEntry, bool]:
     """
     Record an admin-authorized corrective credit (+) or debit (-) adjustment (such as recovering
     an external overpayment) under canonical Business -> SellerSettlement -> SellerLedgerEntry
-    locking with atomic SettlementAuditOutbox emission.
+    locking with atomic SettlementAuditOutbox emission, returning `(entry, created)`.
     """
     _require_marketplace_admin(actor_user, db=db)
     quant_amount = _require_decimal(amount, "amount").quantize(
@@ -1679,8 +1734,56 @@ def record_settlement_correction_adjustment(
                     f"Currency mismatch: settlement operates in {settlement.currency}, got {target_currency}"
                 )
 
+        if seller_order_id is not None:
+            seller_order = db.get(SellerOrder, seller_order_id)
+            if seller_order is None:
+                raise SettlementValidationError("Referenced seller_order_id does not exist")
+            if seller_order.business_id != business.id:
+                raise SettlementValidationError(
+                    "Referenced seller_order_id belongs to a different seller business"
+                )
+
+        if norm_key is not None:
+            replay_outbox = db.execute(
+                select(SettlementAuditOutbox).where(
+                    SettlementAuditOutbox.idempotency_key
+                    == f"seller_adjustment:{business.id}:{norm_key}",
+                    SettlementAuditOutbox.outcome == "recorded",
+                )
+            ).scalar_one_or_none()
+            if replay_outbox is not None and replay_outbox.ledger_entry_id is not None:
+                existing_entry = db.get(SellerLedgerEntry, replay_outbox.ledger_entry_id)
+                if existing_entry is not None:
+                    expected_desc = (
+                        f"[{settlement.settlement_number}] {clean_desc}"
+                        if settlement is not None
+                        else clean_desc
+                    )
+                    existing_amt = Decimal(str(existing_entry.amount)).quantize(
+                        MONEY_QUANT, rounding=ROUND_HALF_UP
+                    )
+                    if (
+                        existing_amt != quant_amount
+                        or existing_entry.currency.upper() != target_currency
+                        or (existing_entry.description or "") != expected_desc
+                        or (
+                            reference_id is not None
+                            and existing_entry.source_id != reference_id
+                        )
+                        or (
+                            seller_order_id is not None
+                            and existing_entry.seller_order_id != seller_order_id
+                        )
+                    ):
+                        raise SettlementIdempotencyConflictError(
+                            "Adjustment idempotency_key already used with conflicting parameters"
+                        )
+                    db.commit()
+                    db.refresh(existing_entry)
+                    return existing_entry, False
+
         source_id = reference_id or uuid4()
-        entry, _ = post_ledger_entry(
+        entry, created = post_ledger_entry(
             db,
             business_id=business.id,
             entry_type="seller_adjustment",
@@ -1696,6 +1799,23 @@ def record_settlement_correction_adjustment(
             ),
             created_by_user_id=actor_user.id,
         )
+        if not created:
+            expected_desc = (
+                f"[{settlement.settlement_number}] {clean_desc}"
+                if settlement is not None
+                else clean_desc
+            )
+            existing_amt = Decimal(str(entry.amount)).quantize(
+                MONEY_QUANT, rounding=ROUND_HALF_UP
+            )
+            if (
+                existing_amt != quant_amount
+                or entry.currency.upper() != target_currency
+                or (entry.description or "") != expected_desc
+            ):
+                raise SettlementIdempotencyConflictError(
+                    "Adjustment reference_id already used with conflicting parameters"
+                )
 
         audit_key = (
             f"seller_adjustment:{business.id}:{norm_key}"
@@ -1722,7 +1842,7 @@ def record_settlement_correction_adjustment(
         )
         db.commit()
         db.refresh(entry)
-        return entry
+        return entry, created
 
     except (SettlementValidationError, SettlementStateError) as exc:
         db.rollback()
@@ -1742,3 +1862,323 @@ def record_settlement_correction_adjustment(
     except Exception:
         db.rollback()
         raise
+
+
+def record_settlement_correction_adjustment(
+    db: Session,
+    *,
+    business_id: UUID,
+    amount: Decimal,
+    currency: str,
+    description: str,
+    actor_user: User,
+    settlement_id: UUID | None = None,
+    seller_order_id: UUID | None = None,
+    reference_id: UUID | None = None,
+    idempotency_key: str | None = None,
+) -> SellerLedgerEntry:
+    """Record (or idempotently replay) a corrective seller adjustment and return the ledger entry."""
+    entry, _ = record_settlement_correction_adjustment_with_status(
+        db,
+        business_id=business_id,
+        amount=amount,
+        currency=currency,
+        description=description,
+        actor_user=actor_user,
+        settlement_id=settlement_id,
+        seller_order_id=seller_order_id,
+        reference_id=reference_id,
+        idempotency_key=idempotency_key,
+    )
+    return entry
+
+
+def _validate_date_range(
+    created_from: datetime | None,
+    created_to: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    norm_from = _normalize_utc(created_from) if created_from is not None else None
+    norm_to = _normalize_utc(created_to) if created_to is not None else None
+    if norm_from is not None and norm_to is not None and norm_from > norm_to:
+        raise SettlementValidationError(
+            "created_from must be less than or equal to created_to"
+        )
+    return norm_from, norm_to
+
+
+def _validate_sort_order(sort_order: str) -> str:
+    norm = (sort_order or "").strip().lower()
+    if norm not in {"asc", "desc"}:
+        raise SettlementValidationError("sort_order must be 'asc' or 'desc'")
+    return norm
+
+
+def _load_settlement_items_with_entries(
+    db: Session,
+    *,
+    settlement_id: UUID,
+) -> list[dict[str, Any]]:
+    rows = db.execute(
+        select(SellerSettlementItem, SellerLedgerEntry)
+        .join(
+            SellerLedgerEntry,
+            SellerLedgerEntry.id == SellerSettlementItem.ledger_entry_id,
+        )
+        .where(SellerSettlementItem.settlement_id == settlement_id)
+        .order_by(
+            SellerLedgerEntry.created_at.asc(),
+            SellerLedgerEntry.id.asc(),
+        )
+    ).all()
+    items: list[dict[str, Any]] = []
+    for item, entry in rows:
+        items.append(
+            {
+                "id": item.id,
+                "ledger_entry_id": item.ledger_entry_id,
+                "is_active": item.is_active,
+                "released_at": item.released_at,
+                "created_at": item.created_at,
+                "entry_type": entry.entry_type,
+                "amount": Decimal(str(entry.amount)).quantize(
+                    MONEY_QUANT, rounding=ROUND_HALF_UP
+                ),
+                "currency": entry.currency,
+                "source_type": entry.source_type,
+                "source_id": entry.source_id,
+                "seller_order_id": entry.seller_order_id,
+                "payment_id": entry.payment_id,
+                "refund_id": entry.refund_id,
+                "description": entry.description,
+                "entry_created_at": entry.created_at,
+            }
+        )
+    return items
+
+
+def list_settlements_for_admin(
+    db: Session,
+    *,
+    business_id: UUID | None = None,
+    status: str | None = None,
+    currency: str | None = None,
+    settlement_number: str | None = None,
+    created_from: datetime | None = None,
+    created_to: datetime | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[list[SellerSettlement], int]:
+    """List settlements across sellers for marketplace admins with deterministic pagination."""
+    norm_from, norm_to = _validate_date_range(created_from, created_to)
+    norm_order = _validate_sort_order(sort_order)
+
+    stmt = select(SellerSettlement)
+    if business_id is not None:
+        stmt = stmt.where(SellerSettlement.business_id == business_id)
+    if status is not None:
+        norm_status = status.strip().lower()
+        if norm_status not in SETTLEMENT_STATUSES:
+            raise SettlementValidationError(
+                f"Invalid settlement status filter '{status}'"
+            )
+        stmt = stmt.where(SellerSettlement.status == norm_status)
+    if currency is not None:
+        norm_cur = _normalize_currency(currency)
+        stmt = stmt.where(SellerSettlement.currency == norm_cur)
+    if settlement_number is not None and settlement_number.strip():
+        stmt = stmt.where(
+            SellerSettlement.settlement_number == settlement_number.strip().upper()
+        )
+    if norm_from is not None:
+        stmt = stmt.where(SellerSettlement.created_at >= norm_from)
+    if norm_to is not None:
+        stmt = stmt.where(SellerSettlement.created_at <= norm_to)
+
+    sort_columns = {
+        "created_at": SellerSettlement.created_at,
+        "updated_at": SellerSettlement.updated_at,
+        "net_payout_amount": SellerSettlement.net_payout_amount,
+        "status": SellerSettlement.status,
+        "approved_at": SellerSettlement.approved_at,
+        "paid_at": SellerSettlement.paid_at,
+    }
+    if sort_by not in sort_columns:
+        raise SettlementValidationError(f"Unsupported sort_by field '{sort_by}'")
+
+    stmt = apply_sorting(stmt, SellerSettlement, sort_columns, sort_by, norm_order)
+    stmt = stmt.order_by(
+        SellerSettlement.id.desc() if norm_order == "desc" else SellerSettlement.id.asc()
+    )
+    return paginate_select(db, stmt, page=page, page_size=page_size)
+
+
+def get_settlement_detail_for_admin(
+    db: Session,
+    *,
+    settlement_id: UUID,
+) -> dict[str, Any]:
+    """Return full settlement detail, claimed ledger items, and outbox audit events for admins."""
+    settlement = db.get(SellerSettlement, settlement_id)
+    if settlement is None:
+        raise SettlementNotFoundError("Settlement not found")
+
+    items = _load_settlement_items_with_entries(db, settlement_id=settlement.id)
+    audit_events = (
+        db.execute(
+            select(SettlementAuditOutbox)
+            .where(SettlementAuditOutbox.settlement_id == settlement.id)
+            .order_by(
+                SettlementAuditOutbox.occurred_at.desc(),
+                SettlementAuditOutbox.id.desc(),
+            )
+            .limit(50)
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "settlement": settlement,
+        "items": items,
+        "audit_events": audit_events,
+    }
+
+
+def list_settlements_for_seller(
+    db: Session,
+    *,
+    business_id: UUID,
+    status: str | None = None,
+    created_from: datetime | None = None,
+    created_to: datetime | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[list[SellerSettlement], int]:
+    """List read-only settlements strictly scoped to the seller's own business."""
+    business = db.get(Business, business_id)
+    if business is None:
+        raise SettlementNotFoundError("Seller business not found")
+
+    norm_from, norm_to = _validate_date_range(created_from, created_to)
+    norm_order = _validate_sort_order(sort_order)
+
+    stmt = select(SellerSettlement).where(SellerSettlement.business_id == business_id)
+    if status is not None:
+        norm_status = status.strip().lower()
+        if norm_status not in SETTLEMENT_STATUSES:
+            raise SettlementValidationError(
+                f"Invalid settlement status filter '{status}'"
+            )
+        stmt = stmt.where(SellerSettlement.status == norm_status)
+    if norm_from is not None:
+        stmt = stmt.where(SellerSettlement.created_at >= norm_from)
+    if norm_to is not None:
+        stmt = stmt.where(SellerSettlement.created_at <= norm_to)
+
+    sort_columns = {
+        "created_at": SellerSettlement.created_at,
+        "net_payout_amount": SellerSettlement.net_payout_amount,
+        "status": SellerSettlement.status,
+        "approved_at": SellerSettlement.approved_at,
+        "paid_at": SellerSettlement.paid_at,
+    }
+    if sort_by not in sort_columns:
+        raise SettlementValidationError(f"Unsupported sort_by field '{sort_by}'")
+
+    stmt = apply_sorting(stmt, SellerSettlement, sort_columns, sort_by, norm_order)
+    stmt = stmt.order_by(
+        SellerSettlement.id.desc() if norm_order == "desc" else SellerSettlement.id.asc()
+    )
+    return paginate_select(db, stmt, page=page, page_size=page_size)
+
+
+def get_settlement_detail_for_seller(
+    db: Session,
+    *,
+    business_id: UUID,
+    settlement_id: UUID,
+) -> dict[str, Any]:
+    """Return seller-scoped settlement details without internal admin/audit fields."""
+    settlement = db.execute(
+        select(SellerSettlement).where(
+            SellerSettlement.id == settlement_id,
+            SellerSettlement.business_id == business_id,
+        )
+    ).scalar_one_or_none()
+    if settlement is None:
+        raise SettlementNotFoundError("Settlement not found")
+
+    items = _load_settlement_items_with_entries(db, settlement_id=settlement.id)
+    return {
+        "settlement": settlement,
+        "items": items,
+    }
+
+
+def list_seller_ledger_for_business(
+    db: Session,
+    *,
+    business_id: UUID,
+    currency: str | None = None,
+    entry_type: str | None = None,
+    seller_order_id: UUID | None = None,
+    created_from: datetime | None = None,
+    created_to: datetime | None = None,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """List immutable ledger entries and live currency-isolated balance for a seller business."""
+    business = db.get(Business, business_id)
+    if business is None:
+        raise SettlementNotFoundError("Seller business not found")
+
+    target_currency = _normalize_currency(currency, expected=business.currency)
+    norm_from, norm_to = _validate_date_range(created_from, created_to)
+    norm_order = _validate_sort_order(sort_order)
+
+    stmt = select(SellerLedgerEntry).where(
+        SellerLedgerEntry.business_id == business_id,
+        SellerLedgerEntry.currency == target_currency,
+    )
+    if entry_type is not None:
+        norm_type = entry_type.strip().lower()
+        if norm_type not in LEDGER_ENTRY_TYPES:
+            raise SettlementValidationError(
+                f"Invalid ledger entry_type filter '{entry_type}'"
+            )
+        stmt = stmt.where(SellerLedgerEntry.entry_type == norm_type)
+    if seller_order_id is not None:
+        stmt = stmt.where(SellerLedgerEntry.seller_order_id == seller_order_id)
+    if norm_from is not None:
+        stmt = stmt.where(SellerLedgerEntry.created_at >= norm_from)
+    if norm_to is not None:
+        stmt = stmt.where(SellerLedgerEntry.created_at <= norm_to)
+
+    sort_columns = {
+        "created_at": SellerLedgerEntry.created_at,
+        "amount": SellerLedgerEntry.amount,
+        "entry_type": SellerLedgerEntry.entry_type,
+    }
+    if sort_by not in sort_columns:
+        raise SettlementValidationError(f"Unsupported sort_by field '{sort_by}'")
+
+    stmt = apply_sorting(stmt, SellerLedgerEntry, sort_columns, sort_by, norm_order)
+    stmt = stmt.order_by(
+        SellerLedgerEntry.id.desc() if norm_order == "desc" else SellerLedgerEntry.id.asc()
+    )
+    items, total = paginate_select(db, stmt, page=page, page_size=page_size)
+    balance = get_seller_balance(
+        db, business_id=business_id, currency=target_currency
+    )
+    return {
+        "business_id": business_id,
+        "currency": target_currency,
+        "balance": balance,
+        "items": items,
+        "total": total,
+    }

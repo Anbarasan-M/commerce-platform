@@ -213,6 +213,9 @@ def post_seller_order_capture_entries(
       - shipping_earning (+): shipping_fee
       - marketplace_commission (-): commission_amount
       - gateway_fee (-): allocated gateway_fee
+
+    Acquires Business row lock (FOR UPDATE) after parent Order/SellerOrder/Payment locks so
+    ledger writes serialize cleanly against settlement creation, approval, and payouts.
     """
     gw_fee = _require_decimal(gateway_fee, "gateway_fee").quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
@@ -225,6 +228,18 @@ def post_seller_order_capture_entries(
             f"Currency mismatch between SellerOrder ({seller_order.currency}) "
             f"and Payment ({payment.currency})"
         )
+
+    locked_business = (
+        db.execute(
+            select(Business)
+            .where(Business.id == seller_order.business_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalar_one_or_none()
+    )
+    if locked_business is None:
+        raise ValueError("Seller business not found")
 
     merchandise_gross = max(
         Decimal("0.00"),
@@ -419,6 +434,20 @@ def post_seller_order_refund_entries(
             f"Currency mismatch between SellerOrder ({seller_order.currency}), "
             f"Payment ({payment.currency}), and Refund ({refund.currency})"
         )
+
+    # Lock owning seller Business strictly after Order -> ... -> Refund locks so
+    # refund ledger debits + commission reversals serialize atomically against settlements.
+    locked_business = (
+        db.execute(
+            select(Business)
+            .where(Business.id == seller_order.business_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        .scalar_one_or_none()
+    )
+    if locked_business is None:
+        raise ValueError("Seller business not found")
 
     posted: list[SellerLedgerEntry] = []
     debit_amount = -Decimal(str(refund.amount)).quantize(

@@ -11,11 +11,12 @@ from app.core.config import settings
 from app.models.admin_audit_outbox import AdminAuditOutbox
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.reconciliation_log import ReconciliationLog
+from app.models.settlement_audit_outbox import SettlementAuditOutbox
 from app.models.worker_job_run import WorkerJobRun
 
 logger = logging.getLogger(__name__)
 
-TRACKED_JOB_NAMES = ("webhook_worker", "reconciliation_worker")
+TRACKED_JOB_NAMES = ("webhook_worker", "reconciliation_worker", "settlement_audit_worker")
 _MAX_ERROR_LENGTH = 1000
 
 
@@ -496,7 +497,10 @@ def get_recent_job_failures(
             ReconciliationLog.error_message,
             ReconciliationLog.created_at,
         )
-        .where(ReconciliationLog.outcome.in_(("failed", "mismatch")))
+        .where(
+            ReconciliationLog.provider != "settlement_audit",
+            ReconciliationLog.outcome.in_(("failed", "mismatch")),
+        )
         .order_by(ReconciliationLog.created_at.desc())
         .limit(limit)
     ).all()
@@ -540,4 +544,84 @@ def get_recent_job_failures(
             }
             for row in failed_reconciliations
         ],
+    }
+
+
+def get_settlement_audit_monitoring_stats(
+    db: Session,
+    *,
+    max_attempts: int = 5,
+) -> dict[str, Any]:
+    """Return queue depth, retry, lease, and failure statistics for SettlementAuditOutbox."""
+    now = datetime.now(timezone.utc)
+    row = db.execute(
+        select(
+            func.count(SettlementAuditOutbox.id),
+            func.coalesce(
+                func.sum(case((SettlementAuditOutbox.status == "delivered", 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SettlementAuditOutbox.status == "pending", 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (SettlementAuditOutbox.status == "pending")
+                            & (SettlementAuditOutbox.attempt_count > 0)
+                            & (SettlementAuditOutbox.attempt_count < max_attempts),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (SettlementAuditOutbox.status == "processing")
+                            & (
+                                SettlementAuditOutbox.locked_until.is_(None)
+                                | (SettlementAuditOutbox.locked_until >= now)
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (SettlementAuditOutbox.status == "processing")
+                            & (SettlementAuditOutbox.locked_until < now),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((SettlementAuditOutbox.status == "failed", 1), else_=0)),
+                0,
+            ),
+        )
+    ).one()
+    durations = _job_duration_metrics(db, "settlement_audit_worker")
+    return {
+        "total_events": int(row[0] or 0),
+        "delivered_count": int(row[1] or 0),
+        "pending_count": int(row[2] or 0),
+        "pending_retry_count": int(row[3] or 0),
+        "processing_count": int(row[4] or 0),
+        "expired_lease_count": int(row[5] or 0),
+        "dead_letter_failed_count": int(row[6] or 0),
+        **durations,
     }
