@@ -429,6 +429,8 @@ def lookup_guest_order(
         .filter(
             Order.order_number == order_number.strip().upper(),
             Order.customer_email == customer_email.strip().lower(),
+            Order.business_id.is_(None),
+            Order.customer_id.is_(None),
         )
         .first()
     )

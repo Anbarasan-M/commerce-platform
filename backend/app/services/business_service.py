@@ -11,15 +11,23 @@ from app.models.business_membership import BusinessMembership
 from app.models.user_role import UserRole
 from app.schemas.business import BusinessCreate, BusinessUpdate
 
+
+class BusinessSlugConflictError(ValueError):
+    """Raised when a business slug already exists."""
+
+
 def create_business(
     db: Session,
     business_data: BusinessCreate,
     owner_id
 ) -> Business:
+    normalized_slug = business_data.slug.strip().lower()
+    if len(normalized_slug) < 2:
+        raise ValueError("Business slug cannot be empty")
 
     business = Business(
         name=business_data.name,
-        slug=business_data.slug.strip().lower(),
+        slug=normalized_slug,
         description=business_data.description,
         business_type=business_data.business_type,
         country_code=business_data.country_code.upper(),
@@ -54,6 +62,10 @@ def create_business(
 
         db.commit()
         db.refresh(business)
+
+    except IntegrityError:
+        db.rollback()
+        raise BusinessSlugConflictError("Business slug already exists")
 
     except Exception:
         db.rollback()
@@ -129,7 +141,7 @@ def update_business(
 
     except IntegrityError:
         db.rollback()
-        raise ValueError("Business slug already exists")
+        raise BusinessSlugConflictError("Business slug already exists")
 
     except Exception:
         db.rollback()

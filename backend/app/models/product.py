@@ -75,3 +75,9 @@ class Product(Base):
     secondary="product_categories",
     back_populates="products"
     )
+
+    media: Mapped[list["ProductMedia"]] = relationship(
+        back_populates="product",
+        cascade="all, delete-orphan",
+        order_by="ProductMedia.position, ProductMedia.created_at, ProductMedia.id",
+    )

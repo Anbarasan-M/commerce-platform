@@ -18,24 +18,45 @@ from app.models.inventory import Inventory
 CART_EXPIRY_DAYS = 30
 
 
+def _ensure_legacy_storefront_available(
+    db: Session,
+    business_id: UUID,
+    store_id: UUID,
+) -> Store:
+    store = (
+        db.query(Store)
+        .filter(
+            Store.id == store_id,
+            Store.business_id == business_id,
+        )
+        .first()
+    )
+    if not store:
+        raise LookupError("Store not found")
+
+    business = (
+        db.query(Business)
+        .filter(Business.id == business_id)
+        .first()
+    )
+    if (
+        not business
+        or business.status != "active"
+        or business.approval_status != "approved"
+        or store.status != "active"
+    ):
+        raise PermissionError("Store is not available for transactions")
+
+    return store
+
+
 def create_cart(
     db: Session,
     business_id: UUID,
     store_id: UUID
 ):
 
-    store = (
-        db.query(Store)
-        .filter(
-            Store.id == store_id,
-            Store.business_id == business_id,
-            Store.status == "active"
-        )
-        .first()
-    )
-
-    if not store:
-        raise ValueError("Store not found")
+    _ensure_legacy_storefront_available(db, business_id, store_id)
 
     cart = Cart(
         business_id=business_id,
@@ -75,6 +96,8 @@ def get_active_cart(
     if not cart:
         raise ValueError("Active cart not found")
 
+    _ensure_legacy_storefront_available(db, business_id, store_id)
+
     expires_at = (
         cart.expires_at.replace(tzinfo=timezone.utc)
         if cart.expires_at.tzinfo is None
@@ -105,10 +128,22 @@ def get_available_variant(
             Product,
             Product.id == ProductVariant.product_id
         )
+        .join(
+            Store,
+            Store.id == Product.store_id
+        )
+        .join(
+            Business,
+            Business.id == Product.business_id
+        )
         .filter(
             ProductVariant.id == variant_id,
             Product.business_id == business_id,
             Product.store_id == store_id,
+            Store.business_id == business_id,
+            Store.status == "active",
+            Business.status == "active",
+            Business.approval_status == "approved",
             Product.status == "active",
             ProductVariant.status == "active"
         )

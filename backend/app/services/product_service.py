@@ -1,14 +1,25 @@
+from decimal import Decimal
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
-# from sqlalchemy.orm import 
 
 from app.models.product import Product
+from app.models.product_variant import ProductVariant
 from app.models.category import Category
 from app.models.store import Store
 from app.models.business import Business
-from app.schemas.product import ProductCreate
+from app.schemas.product import ProductCreate, ProductUpdate
 from app.services.pagination import apply_sorting, build_paginated_response
 from uuid import UUID
+
+
+class ProductNotFoundError(ValueError):
+    """Raised when a product does not exist within the seller's store."""
+
+
+class ProductStateConflictError(ValueError):
+    """Raised when a product lifecycle transition is not allowed."""
 
 
 PRODUCT_SORT_COLUMNS = {
@@ -367,3 +378,155 @@ def delete_product(
     except Exception:
         db.rollback()
         raise
+
+
+def publish_product(
+    db: Session,
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+) -> Product:
+    """Publish a draft product after validating seller approval and active sellable variants."""
+    business = (
+        db.query(Business)
+        .filter(Business.id == business_id)
+        .first()
+    )
+    if business is None:
+        raise ProductNotFoundError("Business not found")
+    if business.status != "active":
+        raise PermissionError("Business must be active to publish products")
+    if business.approval_status != "approved":
+        raise PermissionError("Seller business must be approved to publish products")
+
+    store = (
+        db.query(Store)
+        .filter(
+            Store.id == store_id,
+            Store.business_id == business_id,
+            Store.status == "active",
+        )
+        .first()
+    )
+    if store is None:
+        raise ProductNotFoundError("Store not found or inactive")
+
+    product = db.execute(
+        select(Product)
+        .options(selectinload(Product.categories))
+        .where(
+            Product.id == product_id,
+            Product.business_id == business_id,
+            Product.store_id == store_id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if product is None:
+        raise ProductNotFoundError("Product not found")
+    if product.status == "inactive":
+        raise ProductStateConflictError("Inactive or deleted products cannot be published")
+
+    name = (product.name or "").strip()
+    slug = (product.slug or "").strip()
+    if len(name) < 2:
+        raise ValueError("Product name must be at least 2 characters before publishing")
+    if len(slug) < 2:
+        raise ValueError("Product slug must be at least 2 characters before publishing")
+
+    has_sellable_variant = (
+        db.query(ProductVariant.id)
+        .filter(
+            ProductVariant.product_id == product.id,
+            ProductVariant.status == "active",
+            ProductVariant.price > Decimal("0"),
+        )
+        .first()
+        is not None
+    )
+    if not has_sellable_variant:
+        raise ValueError(
+            "Product must have at least one active variant with a positive price before publishing"
+        )
+
+    if product.status == "active":
+        return product
+
+    if product.status != "draft":
+        raise ProductStateConflictError(
+            f"Product in status '{product.status}' cannot be published"
+        )
+
+    try:
+        product.status = "active"
+        db.commit()
+        db.refresh(product)
+    except Exception:
+        db.rollback()
+        raise
+
+    return product
+
+
+def unpublish_product(
+    db: Session,
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+) -> Product:
+    """Unpublish an active product back to draft without deleting it or its media."""
+    business = (
+        db.query(Business)
+        .filter(Business.id == business_id)
+        .first()
+    )
+    if business is None:
+        raise ProductNotFoundError("Business not found")
+    if business.status != "active":
+        raise PermissionError("Business must be active to unpublish products")
+
+    store = (
+        db.query(Store)
+        .filter(
+            Store.id == store_id,
+            Store.business_id == business_id,
+            Store.status == "active",
+        )
+        .first()
+    )
+    if store is None:
+        raise ProductNotFoundError("Store not found or inactive")
+
+    product = db.execute(
+        select(Product)
+        .options(selectinload(Product.categories))
+        .where(
+            Product.id == product_id,
+            Product.business_id == business_id,
+            Product.store_id == store_id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if product is None:
+        raise ProductNotFoundError("Product not found")
+    if product.status == "inactive":
+        raise ProductStateConflictError("Inactive or deleted products cannot be unpublished")
+
+    if product.status == "draft":
+        return product
+
+    if product.status != "active":
+        raise ProductStateConflictError(
+            f"Product in status '{product.status}' cannot be unpublished"
+        )
+
+    try:
+        product.status = "draft"
+        db.commit()
+        db.refresh(product)
+    except Exception:
+        db.rollback()
+        raise
+
+    return product

@@ -162,6 +162,7 @@ def create_business_with_membership(db_session: Session):
         user: User,
         role: str = "owner",
         business_status: str = "active",
+        approval_status: str = "approved",
         membership_status: str = "active",
         name: str = "Acme Commerce",
         slug: str | None = None,
@@ -171,6 +172,7 @@ def create_business_with_membership(db_session: Session):
             slug=slug or f"biz-{uuid.uuid4().hex[:8]}",
             business_type="retail",
             status=business_status,
+            approval_status=approval_status,
         )
         db_session.add(business)
         db_session.flush()

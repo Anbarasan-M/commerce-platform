@@ -29,7 +29,7 @@ def validate_variant(
             Product.id == product_id,
             Product.business_id == business_id,
             Product.store_id == store_id,
-            Product.status == "active",
+            Product.status.in_(("draft", "active")),
             ProductVariant.status == "active"
         )
         .first()

@@ -9,6 +9,7 @@ from app.models.business import Business
 from app.models.category import Category
 from app.models.inventory import Inventory
 from app.models.product import Product
+from app.models.product_media import ProductMedia
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
 
@@ -29,9 +30,46 @@ def _approved_marketplace_products_query(db: Session):
     )
 
 
+def _load_media_by_product(
+    db: Session,
+    product_ids: list[UUID],
+) -> tuple[dict[UUID, list[dict]], dict[UUID, list[dict]]]:
+    """Batch-load product-level and variant-level media in deterministic order without N+1."""
+    if not product_ids:
+        return {}, {}
+
+    rows = (
+        db.query(ProductMedia)
+        .filter(ProductMedia.product_id.in_(product_ids))
+        .order_by(
+            ProductMedia.position.asc(),
+            ProductMedia.created_at.asc(),
+            ProductMedia.id.asc(),
+        )
+        .all()
+    )
+    product_media_map: dict[UUID, list[dict]] = {}
+    variant_media_map: dict[UUID, list[dict]] = {}
+    for row in rows:
+        serialized = {
+            "id": row.id,
+            "variant_id": row.variant_id,
+            "image_url": row.image_url,
+            "alt_text": row.alt_text,
+            "position": row.position,
+            "is_primary": row.is_primary,
+        }
+        if row.variant_id is None:
+            product_media_map.setdefault(row.product_id, []).append(serialized)
+        else:
+            variant_media_map.setdefault(row.variant_id, []).append(serialized)
+    return product_media_map, variant_media_map
+
+
 def _load_variants_with_stock(
     db: Session,
     product_ids: list[UUID],
+    variant_media_map: dict[UUID, list[dict]] | None = None,
 ) -> dict[UUID, list[dict]]:
     if not product_ids:
         return {}
@@ -63,6 +101,11 @@ def _load_variants_with_stock(
                 "compare_at_price": variant.compare_at_price,
                 "attributes": variant.attributes,
                 "available_quantity": available,
+                "media": (
+                    variant_media_map.get(variant.id, [])
+                    if variant_media_map is not None
+                    else []
+                ),
             }
         )
     return variants_by_product
@@ -73,7 +116,29 @@ def _serialize_marketplace_product(
     store: Store,
     business: Business,
     variants: list[dict],
+    product_media: list[dict] | None = None,
 ) -> dict:
+    media_list = product_media or []
+    primary_url = next(
+        (m["image_url"] for m in media_list if m["is_primary"]),
+        None,
+    )
+    if primary_url is None and media_list:
+        primary_url = media_list[0]["image_url"]
+    if primary_url is None:
+        for variant in variants:
+            v_media = variant.get("media") or []
+            v_primary = next(
+                (m["image_url"] for m in v_media if m["is_primary"]),
+                None,
+            )
+            if v_primary:
+                primary_url = v_primary
+                break
+            if v_media:
+                primary_url = v_media[0]["image_url"]
+                break
+
     return {
         "id": product.id,
         "business_id": business.id,
@@ -85,6 +150,8 @@ def _serialize_marketplace_product(
         "slug": product.slug,
         "description": product.description,
         "brand": product.brand,
+        "primary_image_url": primary_url,
+        "media": media_list,
         "categories": [
             {
                 "id": cat.id,
@@ -176,7 +243,8 @@ def list_marketplace_products(
     rows = query.order_by(order_expr, tie_breaker).offset(skip).limit(page_size).all()
 
     product_ids = [product.id for product, _, _ in rows]
-    variants_map = _load_variants_with_stock(db, product_ids)
+    product_media_map, variant_media_map = _load_media_by_product(db, product_ids)
+    variants_map = _load_variants_with_stock(db, product_ids, variant_media_map)
 
     items = [
         _serialize_marketplace_product(
@@ -184,6 +252,7 @@ def list_marketplace_products(
             store,
             business,
             variants_map.get(product.id, []),
+            product_media_map.get(product.id, []),
         )
         for product, store, business in rows
     ]
@@ -207,12 +276,14 @@ def get_marketplace_product(db: Session, product_id: UUID) -> dict:
         raise ValueError("Product not found")
 
     product, store, business = row
-    variants_map = _load_variants_with_stock(db, [product.id])
+    product_media_map, variant_media_map = _load_media_by_product(db, [product.id])
+    variants_map = _load_variants_with_stock(db, [product.id], variant_media_map)
     return _serialize_marketplace_product(
         product,
         store,
         business,
         variants_map.get(product.id, []),
+        product_media_map.get(product.id, []),
     )
 
 

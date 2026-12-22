@@ -52,7 +52,7 @@ def test_create_cart_success(
     assert uuid.UUID(data["session_id"])
 
 
-def test_create_cart_inactive_or_missing_store_returns_404(
+def test_create_cart_inactive_store_returns_403_and_missing_store_returns_404(
     client: TestClient,
     create_user,
     create_business_with_membership,
@@ -62,10 +62,13 @@ def test_create_cart_inactive_or_missing_store_returns_404(
     business, _ = create_business_with_membership(user=owner, role="owner")
     inactive_store = create_store(business=business, status="inactive")
 
-    for target_store in [uuid.uuid4(), inactive_store.id]:
-        response = client.post(_carts_url(business.id, target_store))
-        assert response.status_code == 404
-        assert response.json()["detail"] == "Store not found"
+    missing_response = client.post(_carts_url(business.id, uuid.uuid4()))
+    assert missing_response.status_code == 404
+    assert missing_response.json()["detail"] == "Store not found"
+
+    inactive_response = client.post(_carts_url(business.id, inactive_store.id))
+    assert inactive_response.status_code == 403
+    assert inactive_response.json()["detail"] == "Store is not available for transactions"
 
 
 def test_get_current_cart_success_and_not_found(

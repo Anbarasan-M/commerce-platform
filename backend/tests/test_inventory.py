@@ -105,7 +105,7 @@ def test_get_inventory_with_existing_record_and_reserved_quantity(
     }
 
 
-def test_get_inventory_inactive_or_draft_product_or_variant_returns_404(
+def test_get_inventory_inactive_product_or_variant_returns_404_and_draft_allowed(
     client: TestClient,
     create_user,
     auth_headers,
@@ -121,11 +121,21 @@ def test_get_inventory_inactive_or_draft_product_or_variant_returns_404(
     draft_product = create_product(business=business, store=store, status="draft")
     draft_prod_variant = create_variant(product=draft_product, status="active")
 
+    inactive_product = create_product(business=business, store=store, status="inactive")
+    inactive_prod_variant = create_variant(product=inactive_product, status="active")
+
     active_product = create_product(business=business, store=store, status="active")
     inactive_variant = create_variant(product=active_product, status="inactive")
 
+    draft_resp = client.get(
+        _inventory_url(business.id, store.id, draft_product.id, draft_prod_variant.id),
+        headers=auth_headers(user),
+    )
+    assert draft_resp.status_code == 200
+    assert draft_resp.json()["variant_id"] == str(draft_prod_variant.id)
+
     for prod, var in [
-        (draft_product, draft_prod_variant),
+        (inactive_product, inactive_prod_variant),
         (active_product, inactive_variant),
     ]:
         response = client.get(

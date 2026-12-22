@@ -14,6 +14,7 @@ from app.models.business_membership import BusinessMembership
 from app.schemas.business import BusinessCreate, BusinessResponse, BusinessUpdate
 
 from app.services.business_service import (
+    BusinessSlugConflictError,
     create_business,
     get_user_businesses,
     get_business_by_id,
@@ -39,11 +40,22 @@ def create_business_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    business = create_business(
-        db=db,
-        business_data=business_data,
-        owner_id=current_user.id
-    )
+    try:
+        business = create_business(
+            db=db,
+            business_data=business_data,
+            owner_id=current_user.id
+        )
+    except BusinessSlugConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
 
     return business
 
@@ -94,9 +106,20 @@ def update_business_endpoint(
             business_data=business_data
         )
 
-    except ValueError as e:
+    except BusinessSlugConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+
+    except ValueError as e:
+        error_status = (
+            status.HTTP_404_NOT_FOUND
+            if str(e) == "Business not found"
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(
+            status_code=error_status,
             detail=str(e)
         )
         

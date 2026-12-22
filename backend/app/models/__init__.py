@@ -7,6 +7,7 @@ from app.models.product import Product
 from app.models.category import Category
 from app.models.product_category import ProductCategory
 from app.models.product_variant import ProductVariant
+from app.models.product_media import ProductMedia
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
 from app.models.inventory_reservation import InventoryReservation

@@ -16,11 +16,16 @@ from app.models.business_membership import BusinessMembership
 from app.models.store import Store
 from app.schemas.product import ProductCreate, ProductResponse, ProductListResponse, ProductUpdate
 from app.services.product_service import (
+    ProductNotFoundError,
+    ProductStateConflictError,
     create_product,
     get_business_products,
     get_product_by_id,
-    update_product, 
-    delete_product)
+    publish_product,
+    unpublish_product,
+    update_product,
+    delete_product,
+)
 
 
 router = APIRouter(
@@ -205,4 +210,94 @@ def delete_business_product(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(e)
+        )
+
+
+@router.post(
+    "/{business_id}/stores/{store_id}/products/{product_id}/publish",
+    response_model=ProductResponse,
+    status_code=status.HTTP_200_OK,
+)
+def publish_business_product(
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+    store: Store = Depends(get_active_store),
+    db: Session = Depends(get_db),
+):
+    """Publish a seller's draft product after validating seller approval and active variants."""
+    try:
+        return publish_product(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store.id,
+            product_id=product_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        )
+    except ProductNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+    except ProductStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+
+@router.post(
+    "/{business_id}/stores/{store_id}/products/{product_id}/unpublish",
+    response_model=ProductResponse,
+    status_code=status.HTTP_200_OK,
+)
+def unpublish_business_product(
+    business_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    membership: BusinessMembership = Depends(
+        require_business_role(["owner", "admin"])
+    ),
+    store: Store = Depends(get_active_store),
+    db: Session = Depends(get_db),
+):
+    """Unpublish an active product back to draft without deleting it."""
+    try:
+        return unpublish_product(
+            db=db,
+            business_id=membership.business_id,
+            store_id=store.id,
+            product_id=product_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        )
+    except ProductNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+    except ProductStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
         )

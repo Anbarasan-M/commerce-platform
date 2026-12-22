@@ -11,7 +11,7 @@ from sqlalchemy import (
 )
 
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
 
@@ -80,4 +80,10 @@ class ProductVariant(Base):
         String(20),
         default="active",
         nullable=False
+    )
+
+    media: Mapped[list["ProductMedia"]] = relationship(
+        back_populates="variant",
+        cascade="all, delete-orphan",
+        order_by="ProductMedia.position, ProductMedia.created_at, ProductMedia.id",
     )

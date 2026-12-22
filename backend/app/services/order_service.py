@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 
 from app.core.metrics import checkout_failures_total, orders_created_total
+from app.models.business import Business
 from app.models.cart import Cart
 from app.models.cart_item import CartItem
 
@@ -16,6 +17,7 @@ from app.models.order_item import OrderItem
 
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
+from app.models.store import Store
 
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
@@ -83,6 +85,29 @@ def checkout_cart(
         if expires_at <= datetime.now(timezone.utc):
             locked_cart.status = "expired"
             raise ValueError("Cart has expired")
+
+        # Enforce seller approval and active store/business on legacy checkout
+        business = (
+            db.query(Business)
+            .filter(Business.id == locked_cart.business_id)
+            .first()
+        )
+        store = (
+            db.query(Store)
+            .filter(
+                Store.id == locked_cart.store_id,
+                Store.business_id == locked_cart.business_id,
+            )
+            .first()
+        )
+        if (
+            not business
+            or not store
+            or business.status != "active"
+            or business.approval_status != "approved"
+            or store.status != "active"
+        ):
+            raise PermissionError("Store is not available for transactions")
 
         # 2. Prevent duplicate checkout
 

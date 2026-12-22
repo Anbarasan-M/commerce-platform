@@ -1,7 +1,19 @@
 from datetime import datetime
 from decimal import Decimal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from uuid import UUID
+
+
+def _normalize_business_slug(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if len(normalized) < 2:
+        raise ValueError("Business slug must be at least 2 non-whitespace characters")
+    if len(normalized) > 150:
+        raise ValueError("Business slug must be at most 150 characters")
+    return normalized
+
 
 class BusinessCreate(BaseModel):
     name: str = Field(min_length=2, max_length=150)
@@ -11,6 +23,11 @@ class BusinessCreate(BaseModel):
     country_code: str = Field(default="IN", min_length=2, max_length=2)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     timezone: str = Field(default="Asia/Kolkata", max_length=50)
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, value: str) -> str:
+        return _normalize_business_slug(value)  # type: ignore[return-value]
 
 
 class BusinessResponse(BaseModel):
@@ -56,3 +73,8 @@ class BusinessUpdate(BaseModel):
     country_code: str | None = Field(default=None, min_length=2, max_length=2)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
     timezone: str | None = Field(default=None, max_length=50)
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, value: str | None) -> str | None:
+        return _normalize_business_slug(value)

@@ -60,6 +60,20 @@ def create(
             cart
         )
 
+    except LookupError as error:
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error)
+        )
+
+    except PermissionError as error:
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(error)
+        )
+
     except ValueError as error:
 
         raise HTTPException(
@@ -102,6 +116,13 @@ def add_item(
             payload.quantity
         )
 
+    except PermissionError as error:
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(error)
+        )
+
     except ValueError as error:
 
         raise HTTPException(
@@ -128,6 +149,13 @@ def update_item(
             cart,
             item_id,
             payload.quantity
+        )
+
+    except PermissionError as error:
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(error)
         )
 
     except ValueError as error:

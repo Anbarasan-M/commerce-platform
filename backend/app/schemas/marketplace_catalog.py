@@ -23,6 +23,15 @@ class MarketplaceCategorySummary(BaseModel):
     parent_id: UUID | None = None
 
 
+class MarketplaceMediaSummary(BaseModel):
+    id: UUID
+    variant_id: UUID | None = None
+    image_url: str
+    alt_text: str | None = None
+    position: int
+    is_primary: bool
+
+
 class MarketplaceVariantSummary(BaseModel):
     id: UUID
     name: str
@@ -31,6 +40,7 @@ class MarketplaceVariantSummary(BaseModel):
     compare_at_price: Decimal | None = None
     attributes: dict
     available_quantity: int
+    media: list[MarketplaceMediaSummary] = []
 
 
 class MarketplaceProductResponse(BaseModel):
@@ -44,6 +54,8 @@ class MarketplaceProductResponse(BaseModel):
     slug: str
     description: str | None = None
     brand: str | None = None
+    primary_image_url: str | None = None
+    media: list[MarketplaceMediaSummary] = []
     categories: list[MarketplaceCategorySummary] = []
     variants: list[MarketplaceVariantSummary] = []
 

@@ -69,6 +69,13 @@ def checkout(
             shipping_address=payload.shipping_address.model_dump()
         )
 
+    except PermissionError as error:
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(error)
+        )
+
     except ValueError as error:
 
         raise HTTPException(
