@@ -455,6 +455,188 @@ def get_cart_details(
     }
 
 
+def preview_marketplace_cart(
+    db: Session,
+    *,
+    cart: Cart,
+    country_code: str,
+    region: str | None = None,
+    discount_by_business: dict[UUID, Decimal] | None = None,
+) -> dict:
+    """Read-only shipping and tax preview for an active marketplace cart.
+
+    Reuses `shipping_tax_service.calculate_marketplace_totals` verbatim without mutating
+    cart items, reserving inventory, creating orders/payments, or persisting snapshots.
+    """
+    from app.services.shipping_tax_service import (
+        OrderLineInput,
+        SellerOrderPricingInput,
+        ZERO_MONEY,
+        calculate_marketplace_totals,
+    )
+
+    items = (
+        db.query(CartItem)
+        .filter(CartItem.cart_id == cart.id)
+        .order_by(CartItem.variant_id.asc(), CartItem.id.asc())
+        .all()
+    )
+    if not items:
+        raise ValueError("Cannot preview an empty cart")
+
+    cart_currency = (cart.currency or "INR").strip().upper()
+    seller_groups: dict[UUID, dict] = {}
+    line_meta: dict[str, dict] = {}
+
+    for item in items:
+        row = (
+            db.query(ProductVariant, Product, Store, Business)
+            .join(Product, Product.id == ProductVariant.product_id)
+            .join(Store, Store.id == Product.store_id)
+            .join(Business, Business.id == Product.business_id)
+            .filter(ProductVariant.id == item.variant_id)
+            .first()
+        )
+        if row is None:
+            raise ValueError("A product in your cart is no longer available")
+        variant, product, store, business = row
+
+        if (
+            business.status != "active"
+            or business.approval_status != "approved"
+            or store.status != "active"
+            or product.status != "active"
+            or variant.status != "active"
+        ):
+            raise ValueError("A product in your cart is no longer available")
+
+        if business.currency.upper() != cart_currency:
+            raise ValueError(
+                f"Currency mismatch for {variant.sku}: expected {cart_currency}"
+            )
+
+        line_total = (variant.price * item.quantity).quantize(Decimal("0.01"))
+        line_key = str(item.id)
+        group = seller_groups.setdefault(
+            business.id,
+            {
+                "business": business,
+                "store": store,
+                "lines": [],
+            },
+        )
+        group["lines"].append(
+            OrderLineInput(
+                line_key=line_key,
+                line_total=line_total,
+                tax_class=product.tax_class or "standard",
+            )
+        )
+        line_meta[line_key] = {
+            "variant_id": variant.id,
+            "product_id": product.id,
+            "product_name": product.name,
+            "sku": variant.sku,
+            "tax_class": (product.tax_class or "standard").strip().lower(),
+            "quantity": item.quantity,
+            "unit_price": variant.price,
+        }
+
+    discounts = discount_by_business or {}
+    seller_inputs = [
+        SellerOrderPricingInput(
+            business_id=biz_id,
+            currency=grp["business"].currency.upper(),
+            lines=grp["lines"],
+            discount_amount=discounts.get(biz_id, ZERO_MONEY),
+        )
+        for biz_id, grp in seller_groups.items()
+    ]
+
+    pricing = calculate_marketplace_totals(
+        db,
+        seller_inputs=seller_inputs,
+        expected_currency=cart_currency,
+        country_code=country_code,
+        region=region,
+    )
+
+    seller_order_responses = []
+    for so_res in pricing.seller_orders:
+        grp = seller_groups[so_res.business_id]
+        ship_snap = so_res.shipping_rule_snapshot
+        ship_source = ship_snap.get("source", "fallback_zero")
+        tax_source = so_res.tax_snapshot.get("source", "fallback_zero")
+        threshold_raw = ship_snap.get("free_shipping_threshold")
+
+        item_responses = []
+        for ln in so_res.lines:
+            meta = line_meta[ln.line_key]
+            ln_source = ln.tax_snapshot.get("source", "fallback_zero")
+            item_responses.append(
+                {
+                    "variant_id": meta["variant_id"],
+                    "product_id": meta["product_id"],
+                    "product_name": meta["product_name"],
+                    "sku": meta["sku"],
+                    "tax_class": meta["tax_class"],
+                    "quantity": meta["quantity"],
+                    "unit_price": meta["unit_price"],
+                    "line_total": ln.line_total,
+                    "allocated_discount": ln.allocated_discount,
+                    "taxable_amount": ln.taxable_amount,
+                    "tax_rate": ln.tax_rate,
+                    "tax_amount": ln.tax_amount,
+                    "tax_name": ln.tax_snapshot.get("tax_name"),
+                    "tax_source": ln_source,
+                    "fallback_used": ln_source == "fallback_zero",
+                }
+            )
+
+        seller_order_responses.append(
+            {
+                "business_id": so_res.business_id,
+                "business_name": grp["business"].name,
+                "store_id": grp["store"].id,
+                "store_name": grp["store"].name,
+                "currency": so_res.currency,
+                "subtotal": so_res.subtotal,
+                "discount_amount": so_res.discount_amount,
+                "shipping_fee": so_res.shipping_fee,
+                "tax_amount": so_res.tax_amount,
+                "estimated_total": so_res.total_amount,
+                "shipping_source": ship_source,
+                "shipping_fallback_used": ship_source == "fallback_zero",
+                "free_shipping_applied": bool(ship_snap.get("free_shipping_applied", False)),
+                "free_shipping_threshold": (
+                    Decimal(threshold_raw) if threshold_raw is not None else None
+                ),
+                "tax_source": tax_source,
+                "tax_fallback_used": tax_source in {"fallback_zero", "mixed"},
+                "items": item_responses,
+            }
+        )
+
+    return {
+        "is_preview": True,
+        "currency": pricing.currency,
+        "country_code": pricing.tax_snapshot.get("country_code"),
+        "region": pricing.tax_snapshot.get("region"),
+        "subtotal": pricing.subtotal,
+        "discount_amount": pricing.discount_amount,
+        "shipping_fee": pricing.shipping_fee,
+        "tax_amount": pricing.tax_amount,
+        "estimated_total": pricing.total_amount,
+        "shipping_fallback_used": any(
+            s["shipping_fallback_used"] for s in seller_order_responses
+        ),
+        "tax_fallback_used": any(
+            s["tax_fallback_used"] for s in seller_order_responses
+        ),
+        "seller_orders": seller_order_responses,
+    }
+
+
 def create_marketplace_cart(
     db: Session,
     *,

@@ -12,6 +12,8 @@ from app.schemas.cart import (
     CartItemUpdate,
     CartMergeRequest,
     CartMergeResponse,
+    CartPreviewRequest,
+    CartPreviewResponse,
     CartResponse,
 )
 from app.services.cart_service import (
@@ -21,6 +23,7 @@ from app.services.cart_service import (
     get_cart_details,
     get_latest_customer_marketplace_cart,
     merge_guest_cart_into_customer_cart,
+    preview_marketplace_cart,
     remove_cart_item,
     update_marketplace_cart_item,
 )
@@ -109,6 +112,27 @@ def get_cart_endpoint(
     except ValueError as exc:
         status_code = 410 if "expired" in str(exc).lower() else 404
         raise HTTPException(status_code=status_code, detail=str(exc))
+
+
+@router.post("/preview", response_model=CartPreviewResponse)
+def preview_cart_endpoint(
+    payload: CartPreviewRequest,
+    cart: Cart = Depends(get_current_marketplace_cart),
+    db: Session = Depends(get_db),
+):
+    """Estimate shipping, tax, and total for the active marketplace cart without modifying state."""
+    try:
+        return preview_marketplace_cart(
+            db,
+            cart=cart,
+            country_code=payload.country_code,
+            region=payload.state,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
 
 
 @router.post("/merge", response_model=CartMergeResponse)
