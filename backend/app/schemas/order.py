@@ -65,6 +65,7 @@ class OrderItemResponse(BaseModel):
     unit_price: Decimal
     line_total: Decimal
     tax_amount: Decimal = Decimal("0.00")
+    return_window_days: int | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

@@ -13,6 +13,7 @@ from app.models.returns import Return, ReturnItem, ReturnTrackingEvent
 from app.models.seller_order import SellerOrder
 from app.models.shipment import Shipment, ShipmentItem
 from app.schemas.returns import ReturnApproval, ReturnCreate, ReturnInspection
+from app.services.return_policy_service import check_order_item_return_window
 from app.services.pagination import (
     apply_sorting,
     build_paginated_response,
@@ -255,9 +256,13 @@ def _create_return_locked(
         raise ValueError(msg)
 
     shipment_items_by_id: dict[UUID, ShipmentItem] = {}
-    for shipment_item, shipment, _ in rows:
+    for shipment_item, shipment, order_item in rows:
         if shipment.status != "delivered":
             raise ValueError("Only delivered shipment items can be returned")
+        check_order_item_return_window(
+            order_item=order_item,
+            delivered_at=shipment.delivered_at,
+        )
         shipment_items_by_id[shipment_item.id] = shipment_item
 
     for requested_item in return_data.items:

@@ -47,3 +47,4 @@ from app.models.settlement_audit_outbox import SettlementAuditOutbox
 from app.models.notification_outbox import NotificationOutbox
 from app.models.shipping_rule import ShippingRule
 from app.models.tax_rule import TaxRule
+from app.models.return_policy import ReturnPolicy

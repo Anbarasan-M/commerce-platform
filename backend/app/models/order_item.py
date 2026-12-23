@@ -42,6 +42,10 @@ class OrderItem(Base):
             "tax_amount >= 0",
             name="ck_order_item_tax_amount_non_negative",
         ),
+        CheckConstraint(
+            "return_window_days IS NULL OR return_window_days >= 0",
+            name="ck_order_item_return_window_non_negative",
+        ),
         Index(
             "ix_order_items_order_id",
             "order_id",
@@ -120,6 +124,16 @@ class OrderItem(Base):
     )
 
     tax_snapshot: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
+    return_window_days: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    return_policy_snapshot: Mapped[dict | None] = mapped_column(
         JSON,
         nullable=True,
     )

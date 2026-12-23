@@ -29,6 +29,7 @@ from app.api.admin_payment_capture_conflicts import (
     router as admin_payment_capture_conflicts_router,
 )
 from app.api.admin_refunds import router as admin_refunds_router
+from app.api.admin_return_policies import router as admin_return_policies_router
 from app.api.admin_returns import router as admin_returns_router
 from app.api.admin_settlements import router as admin_settlements_router
 from app.api.marketplace_catalog import router as marketplace_catalog_router
@@ -56,6 +57,7 @@ from app.api.payment_webhooks import router as payment_webhooks_router
 from app.api.refunds import router as refunds_router
 from app.api.shipments import router as shipments_router
 from app.api.returns import router as returns_router
+from app.api.return_policies import router as return_policies_router
 from app.api.health import router as health_router
 from app.api.monitoring import metrics_router, router as monitoring_router
 
@@ -168,6 +170,7 @@ app.include_router(admin_orders_router)
 app.include_router(admin_products_router)
 app.include_router(admin_refunds_router)
 app.include_router(admin_payment_capture_conflicts_router)
+app.include_router(admin_return_policies_router)
 app.include_router(admin_returns_router)
 app.include_router(admin_settlements_router)
 app.include_router(marketplace_catalog_router)
@@ -194,6 +197,7 @@ app.include_router(payments_router)
 app.include_router(payment_webhooks_router)
 app.include_router(refunds_router)
 app.include_router(returns_router)
+app.include_router(return_policies_router)
 app.include_router(health_router)
 app.include_router(monitoring_router)
 app.include_router(metrics_router)

@@ -20,6 +20,7 @@ from app.models.inventory import Inventory
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.product import Product
+from app.models.product_category import ProductCategory
 from app.models.product_variant import ProductVariant
 from app.models.refund import Refund
 from app.models.seller_order import SellerOrder
@@ -31,6 +32,7 @@ from app.services.business_notifications import (
     notify_seller_new_order_in_tx,
     notify_seller_order_cancelled_in_tx,
 )
+from app.services.return_policy_service import resolve_return_policy
 from app.services.shipping_tax_service import (
     OrderLineInput,
     SellerOrderPricingInput,
@@ -501,6 +503,33 @@ def checkout_marketplace_cart(
         )
         pricing_by_biz = {so_res.business_id: so_res for so_res in pricing.seller_orders}
 
+        # Batch-load product categories and resolve return-window policy snapshots
+        # read-only (zero policy-row locks) before creating Order/SellerOrder/OrderItem rows.
+        all_product_ids = {
+            entry["product"].id
+            for grp in seller_groups.values()
+            for entry in grp["entries"]
+        }
+        category_ids_by_product: dict[UUID, list[UUID]] = {}
+        if all_product_ids:
+            for prod_id, cat_id in db.execute(
+                select(ProductCategory.product_id, ProductCategory.category_id).where(
+                    ProductCategory.product_id.in_(all_product_ids)
+                )
+            ).all():
+                category_ids_by_product.setdefault(prod_id, []).append(cat_id)
+
+        return_policy_by_cart_item: dict[UUID, tuple[object | None, dict]] = {}
+        for biz_id, grp in seller_groups.items():
+            for entry in grp["entries"]:
+                prod = entry["product"]
+                return_policy_by_cart_item[entry["cart_item_id"]] = resolve_return_policy(
+                    db,
+                    product_id=prod.id,
+                    category_ids=category_ids_by_product.get(prod.id, []),
+                    business_id=biz_id,
+                )
+
         # Create parent Marketplace Order with immutable aggregate snapshots
         order = Order(
             order_number=generate_order_number(),
@@ -556,7 +585,16 @@ def checkout_marketplace_cart(
                 product = entry["product"]
                 variant = entry["variant"]
                 line_res = line_tax_by_key[str(entry["cart_item_id"])]
+                order_item_id = uuid.uuid4()
+                rp_policy, rp_snap_base = return_policy_by_cart_item[entry["cart_item_id"]]
+                rp_snapshot = {
+                    **rp_snap_base,
+                    "order_id": str(order.id),
+                    "seller_order_id": str(seller_order.id),
+                    "order_item_id": str(order_item_id),
+                }
                 order_item = OrderItem(
+                    id=order_item_id,
                     order_id=order.id,
                     seller_order_id=seller_order.id,
                     product_id=product.id,
@@ -569,6 +607,10 @@ def checkout_marketplace_cart(
                     line_total=entry["line_total"],
                     tax_amount=line_res.tax_amount,
                     tax_snapshot=line_res.tax_snapshot,
+                    return_window_days=(
+                        int(rp_policy.return_window_days) if rp_policy is not None else None
+                    ),
+                    return_policy_snapshot=rp_snapshot,
                 )
                 db.add(order_item)
                 db.flush()
