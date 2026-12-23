@@ -101,6 +101,7 @@ def create_product(
         slug=slug,
         description=product_data.description,
         brand=product_data.brand,
+        tax_class=product_data.tax_class,
         status="draft",
         categories=categories
     )
@@ -305,6 +306,11 @@ def update_product(
 
     if "brand" in update_data:
         product.brand = update_data["brand"]
+
+    if "tax_class" in update_data:
+        if update_data["tax_class"] is None:
+            raise ValueError("tax_class cannot be null")
+        product.tax_class = update_data["tax_class"]
 
     # 7. Update category associations if category_ids was supplied
     if category_ids is not None:

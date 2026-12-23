@@ -21,6 +21,8 @@ from app.api.auth import router as auth_router
 from app.api.admin_sellers import router as admin_sellers_router
 from app.api.admin_categories import router as admin_categories_router
 from app.api.admin_commission_rules import router as admin_commission_rules_router
+from app.api.admin_shipping_rules import router as admin_shipping_rules_router
+from app.api.admin_tax_rules import router as admin_tax_rules_router
 from app.api.admin_orders import router as admin_orders_router
 from app.api.admin_products import router as admin_products_router
 from app.api.admin_payment_capture_conflicts import (
@@ -160,6 +162,8 @@ app.include_router(auth_router)
 app.include_router(admin_sellers_router)
 app.include_router(admin_categories_router)
 app.include_router(admin_commission_rules_router)
+app.include_router(admin_shipping_rules_router)
+app.include_router(admin_tax_rules_router)
 app.include_router(admin_orders_router)
 app.include_router(admin_products_router)
 app.include_router(admin_refunds_router)
