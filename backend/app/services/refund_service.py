@@ -23,6 +23,11 @@ from app.models.shipment import Shipment, ShipmentItem
 from app.models.user import User
 from app.schemas.refund import RefundCreate
 
+from app.services.business_notifications import (
+    notify_refund_completed_in_tx,
+    notify_refund_initiated_in_tx,
+    notify_seller_refund_processed_in_tx,
+)
 from app.services.ledger_service import post_seller_order_refund_entries
 from app.services.payment_gateway import (
     _extract_gateway_refund_receipt,
@@ -527,6 +532,10 @@ def finalize_processed_refund(
         payment=payment,
         order_payment_recalculator=order_payment_recalculator,
     )
+    if newly_processed and not refund.is_orphaned_capture_refund:
+        notify_refund_completed_in_tx(db, order, refund)
+        if seller_order is not None:
+            notify_seller_refund_processed_in_tx(db, seller_order, refund)
     return newly_processed
 
 
@@ -2335,6 +2344,8 @@ def initiate_marketplace_return_refund(
             initiated_by_user_id=actor_user.id,
         )
         db.add(refund)
+        db.flush()
+        notify_refund_initiated_in_tx(db, order, refund)
         gateway_payment_id = target_payment.provider_payment_id
         expected_currency = target_payment.currency
         payment_id = target_payment.id
@@ -2554,6 +2565,8 @@ def initiate_marketplace_seller_order_refund(
             initiated_by_user_id=actor_user.id,
         )
         db.add(refund)
+        db.flush()
+        notify_refund_initiated_in_tx(db, order, refund)
         gateway_payment_id = target_payment.provider_payment_id
         expected_currency = target_payment.currency
         payment_id = target_payment.id

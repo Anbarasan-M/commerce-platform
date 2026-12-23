@@ -25,6 +25,7 @@ from app.models.seller_settlement import (
 )
 from app.models.settlement_audit_outbox import SettlementAuditOutbox
 from app.models.user import User
+from app.services.business_notifications import notify_seller_settlement_paid_in_tx
 from app.services.ledger_service import (
     MONEY_QUANT,
     _require_decimal,
@@ -1527,6 +1528,7 @@ def mark_seller_settlement_paid(
             },
             occurred_at=ts_paid,
         )
+        notify_seller_settlement_paid_in_tx(db, settlement)
         db.commit()
         db.refresh(settlement)
         return settlement

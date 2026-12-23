@@ -25,6 +25,12 @@ from app.models.refund import Refund
 from app.models.seller_order import SellerOrder
 from app.models.shipment import Shipment
 from app.models.store import Store
+from app.services.business_notifications import (
+    notify_order_cancelled_in_tx,
+    notify_order_placed_in_tx,
+    notify_seller_new_order_in_tx,
+    notify_seller_order_cancelled_in_tx,
+)
 
 
 class CheckoutIdempotencyConflictError(ValueError):
@@ -471,6 +477,7 @@ def checkout_marketplace_cart(
         res_expiry = reservation_expires_at or default_reservation_expiry()
 
         # Create SellerOrders, OrderItems, and InventoryReservations
+        created_seller_orders: list[SellerOrder] = []
         for business_id, group in seller_groups.items():
             so_subtotal = group["subtotal"]
             seller_order = SellerOrder(
@@ -487,6 +494,7 @@ def checkout_marketplace_cart(
             )
             db.add(seller_order)
             db.flush()
+            created_seller_orders.append(seller_order)
 
             for entry in group["entries"]:
                 product = entry["product"]
@@ -524,6 +532,11 @@ def checkout_marketplace_cart(
                     order_id=order.id,
                 )
             )
+
+        # Transactional notifications committed atomically with order creation.
+        notify_order_placed_in_tx(db, order)
+        for created_so in created_seller_orders:
+            notify_seller_new_order_in_tx(db, created_so)
 
         locked_cart.status = "converted"
         db.commit()
@@ -763,10 +776,17 @@ def cancel_customer_unpaid_order(
         release_reservations_for_marketplace_order(
             db, order.id, release_status="released"
         )
+        prev_order_status = order.status
+        cancelled_sos: list[SellerOrder] = []
         for so in seller_orders:
             if so.status == "pending":
                 so.status = "cancelled"
+                cancelled_sos.append(so)
         recalculate_marketplace_order_status(db, order, seller_orders)
+        for cancelled_so in cancelled_sos:
+            notify_seller_order_cancelled_in_tx(db, cancelled_so)
+        if prev_order_status != "cancelled" and order.status == "cancelled":
+            notify_order_cancelled_in_tx(db, order)
         db.commit()
         db.refresh(order)
         return serialize_marketplace_order(db, order)
@@ -985,8 +1005,14 @@ def update_seller_order_status(
                 db, so.id, release_status="released"
             )
 
+        prev_so_status = so.status
+        prev_order_status = order.status
         so.status = new_status
         recalculate_marketplace_order_status(db, order, seller_orders)
+        if new_status == "cancelled" and prev_so_status != "cancelled":
+            notify_seller_order_cancelled_in_tx(db, so)
+        if prev_order_status != "cancelled" and order.status == "cancelled":
+            notify_order_cancelled_in_tx(db, order)
         db.commit()
         db.refresh(so)
 

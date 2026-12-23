@@ -20,6 +20,10 @@ from app.models.refund import Refund
 from app.models.seller_ledger_entry import SellerLedgerEntry
 from app.models.seller_order import SellerOrder
 from app.models.user import User
+from app.services.business_notifications import (
+    notify_payment_captured_in_tx,
+    notify_payment_failed_in_tx,
+)
 from app.services.commission_service import (
     allocate_gateway_fee_deterministically,
     snapshot_seller_order_commission,
@@ -561,6 +565,7 @@ def finalize_captured_payment(
                 gateway_fee=so.gateway_fee_amount,
             )
 
+    notify_payment_captured_in_tx(db, order, payment)
     payments_captured_total.inc()
     return True
 
@@ -637,6 +642,29 @@ def handle_failed_payment(
             release_reservations_for_marketplace_order(
                 db, order.id, release_status="released"
             )
+            if not has_closure_window:
+                notify_payment_failed_in_tx(db, order, payment)
+    elif order.business_id is not None and order.payment_status == "unpaid" and not has_closure_window:
+        other_legacy_payment = db.execute(
+            select(Payment.id)
+            .where(
+                Payment.order_id == order.id,
+                Payment.id != payment.id,
+                Payment.status.in_(
+                    (
+                        "pending",
+                        "initiated",
+                        "authorized",
+                        "captured",
+                        "partially_refunded",
+                        "refunded",
+                    )
+                ),
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if other_legacy_payment is None:
+            notify_payment_failed_in_tx(db, order, payment)
 
     return True
 

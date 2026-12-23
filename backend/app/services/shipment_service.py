@@ -18,6 +18,10 @@ from app.schemas.shipment import ShipmentCreate
 
 from datetime import datetime, timezone
 
+from app.services.business_notifications import (
+    notify_shipment_delivered_in_tx,
+    notify_shipment_dispatched_in_tx,
+)
 from app.services.inventory_reservation_service import consume_inventory_for_order_item
 from app.services.marketplace_order_service import recalculate_marketplace_order_status
 from app.services.pagination import (
@@ -498,6 +502,12 @@ def update_shipment_status(
 
                 if all_shipped:
                     order.status = "shipped"
+
+        if current_status != new_status:
+            if new_status == "shipped":
+                notify_shipment_dispatched_in_tx(db, order, shipment)
+            elif new_status == "delivered":
+                notify_shipment_delivered_in_tx(db, order, shipment)
 
         db.commit()
 

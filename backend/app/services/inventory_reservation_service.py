@@ -11,6 +11,10 @@ from app.models.inventory_reservation import InventoryReservation
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.seller_order import SellerOrder
+from app.services.business_notifications import (
+    notify_order_cancelled_in_tx,
+    notify_seller_order_cancelled_in_tx,
+)
 from app.services.order_payment_service import (
     LOCAL_EXPIRY_FAILURE_REASON,
     close_open_payments_on_locked_order,
@@ -532,10 +536,14 @@ def expire_stale_reservations(
                     failure_reason=LOCAL_EXPIRY_FAILURE_REASON,
                     closed_at=cutoff,
                 )
+                prev_order_status = order.status
                 for so in seller_orders:
                     if so.status == "pending":
                         so.status = "cancelled"
+                        notify_seller_order_cancelled_in_tx(db, so)
                 order.status = "cancelled"
+                if prev_order_status != "cancelled":
+                    notify_order_cancelled_in_tx(db, order)
                 expired_orders += 1
                 released_reservations += count
                 db.commit()
