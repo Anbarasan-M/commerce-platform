@@ -11,9 +11,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 - register all SQLAlchemy models on Base.metadata
+from app.core.config import settings
 from app.core.jwt import create_access_token
 from app.core.metrics import reset_metrics
+from app.core.notification_crypto import generate_encryption_key
 from app.core.rate_limit import reset_rate_limiters
+
+if not settings.NOTIFICATION_ENCRYPTION_KEY:
+    settings.NOTIFICATION_ENCRYPTION_KEY = generate_encryption_key()
 from app.core.security import hash_password
 from app.services.health_service import reset_worker_heartbeats
 from app.database.base import Base

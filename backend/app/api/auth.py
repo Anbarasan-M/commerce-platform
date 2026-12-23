@@ -11,6 +11,7 @@ from app.database.dependencies import get_db
 from app.models.user import User
 from app.schemas.user import (
     ChangePasswordRequest,
+    EmailVerificationConfirmRequest,
     LogoutRequest,
     MessageResponse,
     PasswordResetConfirmRequest,
@@ -28,9 +29,11 @@ from app.services.auth_token_service import (
     CrossUserTokenError,
     RefreshTokenReuseError,
     change_user_password,
+    confirm_email_verification,
     confirm_password_reset,
     issue_refresh_token,
     logout_session,
+    request_email_verification,
     request_password_reset,
     rotate_refresh_token,
 )
@@ -225,6 +228,47 @@ def password_reset_confirm(
             new_password=payload.new_password,
         )
         return {"message": "Password has been reset successfully. Please sign in again."}
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+
+@router.post(
+    "/email-verification/request",
+    response_model=MessageResponse,
+    dependencies=[Depends(rate_limit_auth)],
+)
+def email_verification_request(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        request_email_verification(db, user_id=current_user.id)
+        return {
+            "message": "If your email is not yet verified, a verification link has been initiated."
+        }
+    except AuthenticationFailedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+@router.post(
+    "/email-verification/confirm",
+    response_model=MessageResponse,
+    dependencies=[Depends(rate_limit_auth)],
+)
+def email_verification_confirm(
+    payload: EmailVerificationConfirmRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        confirm_email_verification(db, raw_token=payload.token)
+        return {"message": "Email address verified successfully."}
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

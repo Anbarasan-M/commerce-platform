@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy import select
@@ -5,6 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app.models.customer import Customer
+from app.models.email_verification_token import EmailVerificationToken
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.schemas.user import UserCreate, UserProfileUpdate
@@ -115,6 +117,22 @@ def update_user_profile(
                 user.is_verified = False
                 if customer is not None:
                     customer.email = new_email
+
+                # Invalidate pending email verification tokens issued for the previous email
+                # (lock order: User -> Customer -> EmailVerificationToken id ASC).
+                now = datetime.now(timezone.utc)
+                stale_ver_tokens = db.execute(
+                    select(EmailVerificationToken)
+                    .where(
+                        EmailVerificationToken.user_id == user.id,
+                        EmailVerificationToken.consumed_at.is_(None),
+                    )
+                    .order_by(EmailVerificationToken.id.asc())
+                    .execution_options(populate_existing=True)
+                    .with_for_update()
+                ).scalars().all()
+                for tok in stale_ver_tokens:
+                    tok.consumed_at = now
 
         if "first_name" in payload and payload["first_name"] is not None:
             cleaned_first = payload["first_name"].strip()

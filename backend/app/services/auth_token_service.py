@@ -1,8 +1,9 @@
 """Authentication token lifecycle, password change, and password reset services.
 
-Identity Lock Hierarchy (R5):
+Identity Lock Hierarchy (R5 / R6-3):
     User (id ASC) -> Customer (id ASC) -> RefreshToken (id ASC)
-    -> PasswordResetToken (id ASC) -> CustomerAddress (id ASC)
+    -> PasswordResetToken (id ASC) -> EmailVerificationToken (id ASC)
+    -> CustomerAddress (id ASC)
 
 These tables are locked strictly in that order to avoid deadlocks and remain
 disjoint from commerce/settlement locks (Order, SellerOrder, Payment, Refund,
@@ -28,9 +29,11 @@ from app.core.security import (
     validate_password_policy,
     verify_password,
 )
+from app.models.email_verification_token import EmailVerificationToken
 from app.models.password_reset_token import PasswordResetToken
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
+from app.services.notification_service import enqueue_notification_in_tx
 
 logger = logging.getLogger(__name__)
 
@@ -386,21 +389,38 @@ def request_password_reset(
         for prior in prior_tokens:
             prior.consumed_at = now
 
-        db.add(
-            PasswordResetToken(
-                user_id=user.id,
-                token_hash=token_hash,
-                expires_at=expires_at,
-            )
+        reset_record = PasswordResetToken(
+            user_id=user.id,
+            token_hash=token_hash,
+            expires_at=expires_at,
         )
+        db.add(reset_record)
+        db.flush()
+
+        # Default path (R6-3): enqueue encrypted notification inside the exact same transaction
+        # so a failed DB write leaves neither a usable reset token nor a notification outbox row.
+        if delivery_hook is None:
+            enqueue_notification_in_tx(
+                db,
+                idempotency_key=f"password_reset:{reset_record.id}",
+                event_type="customer.password_reset",
+                template_key="customer.password_reset",
+                recipient_user_id=user.id,
+                recipient_address=user.email,
+                entity_type="password_reset_token",
+                entity_id=reset_record.id,
+                payload={"expires_at": expires_at.isoformat()},
+                secret_payload={"token": raw_token},
+            )
+
         recipient_email = user.email
         db.commit()
     except Exception:
         db.rollback()
         raise
 
-    hook = delivery_hook or _default_password_reset_delivery_hook
-    hook(recipient_email, raw_token, expires_at)
+    if delivery_hook is not None:
+        delivery_hook(recipient_email, raw_token, expires_at)
 
 
 def confirm_password_reset(
@@ -427,6 +447,10 @@ def confirm_password_reset(
     now = _now_utc()
 
     try:
+        # Canonical identity lock order (R6-3 fix):
+        #   User -> RefreshToken (id ASC) -> PasswordResetToken (id ASC)
+        # Pre-lock RefreshTokens BEFORE PasswordResetTokens without mutating them,
+        # so an invalid/expired/reused reset token rolls back cleanly with zero side effects.
         user = db.execute(
             select(User)
             .where(User.id == owner_id)
@@ -436,12 +460,29 @@ def confirm_password_reset(
         if user is None or not user.is_active:
             raise ValueError("Invalid or expired password reset token")
 
-        reset_record = db.execute(
-            select(PasswordResetToken)
-            .where(PasswordResetToken.id == reset_id)
+        active_refresh_tokens = db.execute(
+            select(RefreshToken)
+            .where(
+                RefreshToken.user_id == user.id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .order_by(RefreshToken.id.asc())
             .execution_options(populate_existing=True)
             .with_for_update()
-        ).scalar_one_or_none()
+        ).scalars().all()
+
+        unconsumed_reset_tokens = db.execute(
+            select(PasswordResetToken)
+            .where(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.consumed_at.is_(None),
+            )
+            .order_by(PasswordResetToken.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalars().all()
+
+        reset_record = next((r for r in unconsumed_reset_tokens if r.id == reset_id), None)
         if (
             reset_record is None
             or not constant_time_hash_equal(reset_record.token_hash, candidate_hash)
@@ -454,23 +495,162 @@ def confirm_password_reset(
         user.password_changed_at = now
         user.token_version += 1
 
-        # Consume this token and any other outstanding tokens for this user.
-        other_tokens = db.execute(
-            select(PasswordResetToken)
+        for row in unconsumed_reset_tokens:
+            row.consumed_at = now
+
+        for rt in active_refresh_tokens:
+            rt.revoked_at = now
+            rt.revoked_reason = "password_reset"
+
+        db.commit()
+        logger.info("Password reset completed", extra={"user_id": str(user.id)})
+    except ValueError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def request_email_verification(
+    db: Session,
+    *,
+    user_id: UUID,
+) -> bool:
+    """Issue a single-use hashed email verification token and enqueue encrypted delivery in-tx.
+
+    Returns True when a new verification notification was enqueued; False when already verified.
+    Never marks the user verified upon issuance or delivery.
+    Lock order: User -> EmailVerificationToken (id ASC).
+    """
+    now = _now_utc()
+    raw_token = generate_opaque_token()
+    token_hash = hash_opaque_token(raw_token)
+    expires_at = now + timedelta(hours=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_HOURS)
+
+    try:
+        user = db.execute(
+            select(User)
+            .where(User.id == user_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if user is None or not user.is_active:
+            raise AuthenticationFailedError("User not found or inactive")
+
+        if user.is_verified:
+            db.rollback()
+            return False
+
+        # Invalidate any previously issued unconsumed verification tokens so active rows stay bounded.
+        prior_tokens = db.execute(
+            select(EmailVerificationToken)
             .where(
-                PasswordResetToken.user_id == user.id,
-                PasswordResetToken.consumed_at.is_(None),
+                EmailVerificationToken.user_id == user.id,
+                EmailVerificationToken.consumed_at.is_(None),
             )
-            .order_by(PasswordResetToken.id.asc())
+            .order_by(EmailVerificationToken.id.asc())
             .execution_options(populate_existing=True)
             .with_for_update()
         ).scalars().all()
-        for row in other_tokens:
+        for prior in prior_tokens:
+            prior.consumed_at = now
+
+        record = EmailVerificationToken(
+            user_id=user.id,
+            token_hash=token_hash,
+            expires_at=expires_at,
+        )
+        db.add(record)
+        db.flush()
+
+        enqueue_notification_in_tx(
+            db,
+            idempotency_key=f"email_verification:{record.id}",
+            event_type="customer.email_verification",
+            template_key="customer.email_verification",
+            recipient_user_id=user.id,
+            recipient_address=user.email,
+            entity_type="email_verification_token",
+            entity_id=record.id,
+            payload={
+                "first_name": user.first_name,
+                "expires_at": expires_at.isoformat(),
+            },
+            secret_payload={"token": raw_token},
+        )
+        db.commit()
+        logger.info("Email verification requested", extra={"user_id": str(user.id)})
+        return True
+    except AuthenticationFailedError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def confirm_email_verification(
+    db: Session,
+    *,
+    raw_token: str,
+) -> None:
+    """Atomically verify & consume a verification token and mark User.is_verified = True.
+
+    Does NOT bump token_version or revoke existing sessions.
+    Lock order: User -> EmailVerificationToken (id ASC).
+    """
+    if not raw_token or not raw_token.strip():
+        raise ValueError("Invalid or expired email verification token")
+
+    candidate_hash = hash_opaque_token(raw_token.strip())
+    projection = db.execute(
+        select(EmailVerificationToken.id, EmailVerificationToken.user_id).where(
+            EmailVerificationToken.token_hash == candidate_hash
+        )
+    ).first()
+    if projection is None:
+        raise ValueError("Invalid or expired email verification token")
+
+    ver_id, owner_id = projection
+    now = _now_utc()
+
+    try:
+        user = db.execute(
+            select(User)
+            .where(User.id == owner_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if user is None or not user.is_active:
+            raise ValueError("Invalid or expired email verification token")
+
+        unconsumed_tokens = db.execute(
+            select(EmailVerificationToken)
+            .where(
+                EmailVerificationToken.user_id == user.id,
+                EmailVerificationToken.consumed_at.is_(None),
+            )
+            .order_by(EmailVerificationToken.id.asc())
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalars().all()
+
+        target = next((r for r in unconsumed_tokens if r.id == ver_id), None)
+        if (
+            target is None
+            or not constant_time_hash_equal(target.token_hash, candidate_hash)
+            or target.consumed_at is not None
+            or _ensure_utc(target.expires_at) <= now
+        ):
+            raise ValueError("Invalid or expired email verification token")
+
+        user.is_verified = True
+        for row in unconsumed_tokens:
             row.consumed_at = now
 
-        revoke_all_user_refresh_tokens(db, user.id, now=now, reason="password_reset")
         db.commit()
-        logger.info("Password reset completed", extra={"user_id": str(user.id)})
+        logger.info("Email verification completed", extra={"user_id": str(user.id)})
     except ValueError:
         db.rollback()
         raise
