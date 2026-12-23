@@ -64,6 +64,7 @@ class OrderItemResponse(BaseModel):
 
     unit_price: Decimal
     line_total: Decimal
+    tax_amount: Decimal = Decimal("0.00")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -148,6 +149,7 @@ class SellerOrderResponse(BaseModel):
     subtotal: Decimal
     shipping_fee: Decimal
     discount_amount: Decimal
+    tax_amount: Decimal = Decimal("0.00")
     total_amount: Decimal
     status: str
     refund_status: str = "none"
@@ -224,6 +226,7 @@ class AdminMarketplaceOrderSummary(BaseModel):
     subtotal: Decimal
     shipping_fee: Decimal
     discount_amount: Decimal
+    tax_amount: Decimal = Decimal("0.00")
     total_amount: Decimal
     status: str
     payment_status: str
@@ -252,6 +255,7 @@ class AdminMarketplaceOrderDetailResponse(BaseModel):
     subtotal: Decimal
     shipping_fee: Decimal
     discount_amount: Decimal
+    tax_amount: Decimal = Decimal("0.00")
     total_amount: Decimal
     status: str
     payment_status: str
@@ -281,6 +285,7 @@ class MarketplaceOrderResponse(BaseModel):
     subtotal: Decimal
     shipping_fee: Decimal
     discount_amount: Decimal
+    tax_amount: Decimal = Decimal("0.00")
     total_amount: Decimal
     status: str
     payment_status: str

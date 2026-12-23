@@ -31,6 +31,12 @@ from app.services.business_notifications import (
     notify_seller_new_order_in_tx,
     notify_seller_order_cancelled_in_tx,
 )
+from app.services.shipping_tax_service import (
+    OrderLineInput,
+    SellerOrderPricingInput,
+    ZERO_MONEY,
+    calculate_marketplace_totals,
+)
 
 
 class CheckoutIdempotencyConflictError(ValueError):
@@ -190,6 +196,7 @@ def _serialize_seller_order(
         "subtotal": so.subtotal,
         "shipping_fee": so.shipping_fee,
         "discount_amount": so.discount_amount,
+        "tax_amount": so.tax_amount,
         "total_amount": so.total_amount,
         "status": so.status,
         "refund_status": so.refund_status,
@@ -259,6 +266,7 @@ def serialize_marketplace_order(db: Session, order: Order) -> dict:
         "subtotal": order.subtotal,
         "shipping_fee": order.shipping_fee,
         "discount_amount": order.discount_amount,
+        "tax_amount": order.tax_amount,
         "total_amount": order.total_amount,
         "status": order.status,
         "payment_status": order.payment_status,
@@ -442,6 +450,7 @@ def checkout_marketplace_cart(
             group["subtotal"] += line_total
             group["entries"].append(
                 {
+                    "cart_item_id": cart_item.id,
                     "product": product,
                     "variant": variant,
                     "inventory": inventory,
@@ -451,7 +460,48 @@ def checkout_marketplace_cart(
                 }
             )
 
-        # Create parent Marketplace Order
+        # Perform read-only shipping & tax rule lookups and Decimal calculations
+        # using the exact same shared service as cart preview BEFORE creating any
+        # Order/SellerOrder/OrderItem or financial records. Zero rule-row locks taken.
+        dest_country = (
+            shipping_address.get("country_code")
+            if isinstance(shipping_address, dict)
+            else None
+        )
+        dest_region = (
+            shipping_address.get("state")
+            if isinstance(shipping_address, dict)
+            else None
+        )
+        if not dest_country or not str(dest_country).strip():
+            raise ValueError("Shipping destination country_code is required")
+
+        seller_pricing_inputs = [
+            SellerOrderPricingInput(
+                business_id=biz_id,
+                currency=grp["business"].currency.upper(),
+                discount_amount=ZERO_MONEY,
+                lines=[
+                    OrderLineInput(
+                        line_key=str(entry["cart_item_id"]),
+                        line_total=entry["line_total"].quantize(Decimal("0.01")),
+                        tax_class=entry["product"].tax_class or "standard",
+                    )
+                    for entry in grp["entries"]
+                ],
+            )
+            for biz_id, grp in seller_groups.items()
+        ]
+        pricing = calculate_marketplace_totals(
+            db,
+            seller_inputs=seller_pricing_inputs,
+            expected_currency=locked_cart.currency.upper(),
+            country_code=str(dest_country),
+            region=str(dest_region) if dest_region is not None else None,
+        )
+        pricing_by_biz = {so_res.business_id: so_res for so_res in pricing.seller_orders}
+
+        # Create parent Marketplace Order with immutable aggregate snapshots
         order = Order(
             order_number=generate_order_number(),
             business_id=None,
@@ -462,11 +512,13 @@ def checkout_marketplace_cart(
             customer_email=str(customer_email).strip().lower(),
             customer_phone=customer_phone,
             shipping_address=shipping_address,
-            currency=locked_cart.currency.upper(),
-            subtotal=grand_subtotal,
-            shipping_fee=Decimal("0.00"),
-            discount_amount=Decimal("0.00"),
-            total_amount=grand_subtotal,
+            currency=pricing.currency,
+            subtotal=pricing.subtotal,
+            shipping_fee=pricing.shipping_fee,
+            discount_amount=pricing.discount_amount,
+            tax_amount=pricing.tax_amount,
+            tax_snapshot=pricing.tax_snapshot,
+            total_amount=pricing.total_amount,
             status="pending",
             payment_status="unpaid",
             refund_status="none",
@@ -476,20 +528,24 @@ def checkout_marketplace_cart(
 
         res_expiry = reservation_expires_at or default_reservation_expiry()
 
-        # Create SellerOrders, OrderItems, and InventoryReservations
+        # Create SellerOrders, OrderItems, and InventoryReservations with immutable snapshots
         created_seller_orders: list[SellerOrder] = []
         for business_id, group in seller_groups.items():
-            so_subtotal = group["subtotal"]
+            so_pricing = pricing_by_biz[business_id]
+            line_tax_by_key = {ln.line_key: ln for ln in so_pricing.lines}
             seller_order = SellerOrder(
                 marketplace_order_id=order.id,
                 seller_order_number=generate_seller_order_number(),
                 business_id=business_id,
                 store_id=group["store"].id,
-                currency=order.currency,
-                subtotal=so_subtotal,
-                shipping_fee=Decimal("0.00"),
-                discount_amount=Decimal("0.00"),
-                total_amount=so_subtotal,
+                currency=so_pricing.currency,
+                subtotal=so_pricing.subtotal,
+                shipping_fee=so_pricing.shipping_fee,
+                discount_amount=so_pricing.discount_amount,
+                tax_amount=so_pricing.tax_amount,
+                tax_snapshot=so_pricing.tax_snapshot,
+                shipping_rule_snapshot=so_pricing.shipping_rule_snapshot,
+                total_amount=so_pricing.total_amount,
                 status="pending",
             )
             db.add(seller_order)
@@ -499,6 +555,7 @@ def checkout_marketplace_cart(
             for entry in group["entries"]:
                 product = entry["product"]
                 variant = entry["variant"]
+                line_res = line_tax_by_key[str(entry["cart_item_id"])]
                 order_item = OrderItem(
                     order_id=order.id,
                     seller_order_id=seller_order.id,
@@ -510,6 +567,8 @@ def checkout_marketplace_cart(
                     quantity=entry["quantity"],
                     unit_price=entry["unit_price"],
                     line_total=entry["line_total"],
+                    tax_amount=line_res.tax_amount,
+                    tax_snapshot=line_res.tax_snapshot,
                 )
                 db.add(order_item)
                 db.flush()
