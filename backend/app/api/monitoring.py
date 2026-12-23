@@ -9,6 +9,7 @@ from app.database.database import engine
 from app.database.dependencies import get_db
 from app.models.user import User
 from app.services.job_monitoring_service import (
+    get_notification_monitoring_stats,
     get_recent_job_failures,
     get_reconciliation_monitoring_stats,
     get_settlement_audit_monitoring_stats,
@@ -54,6 +55,16 @@ def settlement_audit_monitoring_stats(
 ):
     """Return SettlementAuditOutbox queue, retry, lease, and failure statistics."""
     return get_settlement_audit_monitoring_stats(db)
+
+
+@router.get("/notifications")
+def notification_monitoring_stats(
+    limit: int = Query(20, ge=1, le=100),
+    _: User = Depends(require_operational_access),
+    db: Session = Depends(get_db),
+):
+    """Return authoritative DB-backed NotificationOutbox queue, failure, and worker statistics."""
+    return get_notification_monitoring_stats(db, limit=limit)
 
 
 @router.get("/workers")

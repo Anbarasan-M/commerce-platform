@@ -83,6 +83,7 @@ app.add_middleware(
         "X-Razorpay-Signature",
         "x-razorpay-event-id",
         "X-Request-ID",
+        "Idempotency-Key",
     ],
     expose_headers=["X-Request-ID"],
 )

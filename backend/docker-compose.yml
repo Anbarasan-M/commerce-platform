@@ -79,6 +79,7 @@ services:
     image: commerce-platform-api:1.0
     container_name: commerce-webhook-worker
     restart: unless-stopped
+    stop_grace_period: 30s
 
     command: python -m app.services.payment_webhook_worker
 
@@ -101,6 +102,7 @@ services:
     image: commerce-platform-api:1.0
     container_name: commerce-reconciliation-worker
     restart: unless-stopped
+    stop_grace_period: 30s
 
     command: python -m app.services.reconciliation_worker --run-immediately
 
@@ -122,6 +124,7 @@ services:
   reservation-expiry-worker:
     image: commerce-platform-api:1.0
     restart: unless-stopped
+    stop_grace_period: 30s
 
     command: python -m app.services.reservation_expiry_worker
 
@@ -143,6 +146,7 @@ services:
   settlement-audit-worker:
     image: commerce-platform-api:1.0
     restart: unless-stopped
+    stop_grace_period: 30s
 
     command: python -m app.services.settlement_audit_worker
 
@@ -164,8 +168,31 @@ services:
   maintenance-worker:
     image: commerce-platform-api:1.0
     restart: unless-stopped
+    stop_grace_period: 30s
 
     command: python -m app.services.maintenance_worker
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+  # 9. Transactional Notification Outbox Worker (scalable; protected by SKIP LOCKED & leases)
+  notification-worker:
+    image: commerce-platform-api:1.0
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+    command: python -m app.services.notification_worker
 
     env_file:
       - .env

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.admin_audit_outbox import AdminAuditOutbox
+from app.models.notification_outbox import NotificationOutbox
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.reconciliation_log import ReconciliationLog
 from app.models.settlement_audit_outbox import SettlementAuditOutbox
@@ -22,6 +23,7 @@ TRACKED_JOB_NAMES = (
     "settlement_audit_worker",
     "reservation_expiry_worker",
     "job_run_maintenance_worker",
+    "notification_worker",
 )
 _MAX_ERROR_LENGTH = 1000
 
@@ -34,6 +36,7 @@ def get_stale_threshold_seconds(job_name: str) -> int:
         "settlement_audit_worker": settings.HEALTH_SETTLEMENT_AUDIT_STALE_SECONDS,
         "reservation_expiry_worker": settings.HEALTH_RESERVATION_EXPIRY_STALE_SECONDS,
         "job_run_maintenance_worker": settings.HEALTH_JOB_PRUNE_STALE_SECONDS,
+        "notification_worker": settings.HEALTH_NOTIFICATION_STALE_SECONDS,
     }
     return thresholds.get(job_name, settings.HEALTH_WORKER_HEARTBEAT_TTL_SECONDS)
 
@@ -797,5 +800,141 @@ def get_settlement_audit_monitoring_stats(
         "processing_count": int(row[4] or 0),
         "expired_lease_count": int(row[5] or 0),
         "dead_letter_failed_count": int(row[6] or 0),
+        **durations,
+    }
+
+
+def get_notification_monitoring_stats(
+    db: Session,
+    *,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Return authoritative DB-backed NotificationOutbox queue, age, failure, and worker stats.
+
+    Never exposes plaintext notification payloads, recipient addresses, encrypted secrets,
+    encryption keys, or provider credentials.
+    """
+    now = datetime.now(timezone.utc)
+    row = db.execute(
+        select(
+            func.count(NotificationOutbox.id),
+            func.coalesce(
+                func.sum(case((NotificationOutbox.status == "pending", 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (NotificationOutbox.status == "processing")
+                            & (
+                                NotificationOutbox.locked_until.is_(None)
+                                | (NotificationOutbox.locked_until >= now)
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (NotificationOutbox.status == "processing")
+                            & NotificationOutbox.locked_until.is_not(None)
+                            & (NotificationOutbox.locked_until < now),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((NotificationOutbox.status == "retry_scheduled", 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((NotificationOutbox.status == "sent", 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((NotificationOutbox.status == "dead_lettered", 1), else_=0)),
+                0,
+            ),
+        )
+    ).one()
+
+    oldest_pending_at = db.execute(
+        select(func.min(NotificationOutbox.created_at)).where(
+            NotificationOutbox.status.in_(("pending", "retry_scheduled"))
+        )
+    ).scalar_one_or_none()
+    oldest_pending_age_seconds: float | None = None
+    if oldest_pending_at is not None:
+        oldest_pending_age_seconds = round(
+            max(0.0, (now - _normalize_utc(oldest_pending_at)).total_seconds()),
+            2,
+        )
+
+    recent_failure_rows = db.execute(
+        select(
+            NotificationOutbox.id,
+            NotificationOutbox.event_type,
+            NotificationOutbox.template_key,
+            NotificationOutbox.channel,
+            NotificationOutbox.status,
+            NotificationOutbox.attempt_count,
+            NotificationOutbox.max_attempts,
+            NotificationOutbox.last_error,
+            NotificationOutbox.next_retry_at,
+            NotificationOutbox.dead_lettered_at,
+            NotificationOutbox.updated_at,
+        )
+        .where(
+            NotificationOutbox.status.in_(("dead_lettered", "retry_scheduled")),
+            NotificationOutbox.last_error.is_not(None),
+        )
+        .order_by(NotificationOutbox.updated_at.desc())
+        .limit(limit)
+    ).all()
+
+    worker_health = get_worker_health_from_db(
+        db,
+        "notification_worker",
+        stale_after_seconds=settings.HEALTH_NOTIFICATION_STALE_SECONDS,
+    )
+    durations = _job_duration_metrics(db, "notification_worker")
+
+    return {
+        "total_notifications": int(row[0] or 0),
+        "pending_count": int(row[1] or 0),
+        "processing_count": int(row[2] or 0),
+        "expired_lease_count": int(row[3] or 0),
+        "retry_scheduled_count": int(row[4] or 0),
+        "sent_count": int(row[5] or 0),
+        "dead_lettered_count": int(row[6] or 0),
+        "oldest_pending_age_seconds": oldest_pending_age_seconds,
+        "recent_failures": [
+            {
+                "id": str(fr.id),
+                "event_type": fr.event_type,
+                "template_key": fr.template_key,
+                "channel": fr.channel,
+                "status": fr.status,
+                "attempt_count": int(fr.attempt_count or 0),
+                "max_attempts": int(fr.max_attempts or 0),
+                "error_message": _sanitize_error(fr.last_error),
+                "next_retry_at": fr.next_retry_at.isoformat() if fr.next_retry_at else None,
+                "dead_lettered_at": (
+                    fr.dead_lettered_at.isoformat() if fr.dead_lettered_at else None
+                ),
+                "updated_at": fr.updated_at.isoformat() if fr.updated_at else None,
+            }
+            for fr in recent_failure_rows
+        ],
+        "worker": worker_health,
         **durations,
     }

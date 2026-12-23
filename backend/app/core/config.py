@@ -1,8 +1,11 @@
-from pydantic import field_validator
+from cryptography.fernet import Fernet
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    ENVIRONMENT: str = "development"  # development | test | staging | production
+
     DATABASE_URL: str
     DB_ECHO: bool = False
     DB_POOL_SIZE: int = 10
@@ -157,5 +160,48 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("Batch size, retention, and threshold settings must be positive")
         return value
+
+    @model_validator(mode="after")
+    def validate_production_safety(self):
+        env = (self.ENVIRONMENT or "development").strip().lower()
+        if env != "production":
+            return self
+
+        if len((self.JWT_SECRET_KEY or "").strip()) < 32 or "replace-with" in self.JWT_SECRET_KEY.lower():
+            raise ValueError("Production JWT_SECRET_KEY must be at least 32 characters and non-placeholder")
+
+        webhook_secret = (self.RAZORPAY_WEBHOOK_SECRET or "").strip()
+        if not webhook_secret or "replace-with" in webhook_secret.lower():
+            raise ValueError("Production RAZORPAY_WEBHOOK_SECRET is required and must be non-placeholder")
+
+        if (self.RAZORPAY_KEY_ID or "").startswith("rzp_test_"):
+            raise ValueError("Production RAZORPAY_KEY_ID must not use a test key")
+
+        provider = (self.EMAIL_PROVIDER or "").strip().lower()
+        if provider not in {"smtp", "http"}:
+            raise ValueError("Production EMAIL_PROVIDER must be 'smtp' or 'http' (console/memory disallowed)")
+
+        enc_key = (self.NOTIFICATION_ENCRYPTION_KEY or "").strip()
+        if not enc_key or "replace-with" in enc_key.lower():
+            raise ValueError("Production NOTIFICATION_ENCRYPTION_KEY is required")
+        try:
+            Fernet(enc_key.encode("ascii"))
+        except Exception as exc:
+            raise ValueError("Production NOTIFICATION_ENCRYPTION_KEY must be a valid Fernet key") from exc
+
+        if provider == "smtp":
+            if not self.SMTP_HOST or not self.SMTP_HOST.strip():
+                raise ValueError("SMTP_HOST is required in production when EMAIL_PROVIDER=smtp")
+            if self.SMTP_USE_TLS and self.SMTP_USE_SSL:
+                raise ValueError("Configure either SMTP_USE_TLS or SMTP_USE_SSL, not both")
+        elif provider == "http":
+            endpoint = (self.EMAIL_HTTP_ENDPOINT or "").strip()
+            api_key = (self.EMAIL_HTTP_API_KEY or "").strip()
+            if not endpoint.startswith("https://"):
+                raise ValueError("EMAIL_HTTP_ENDPOINT must use https:// in production")
+            if not api_key or "replace-with" in api_key.lower():
+                raise ValueError("EMAIL_HTTP_API_KEY is required in production when EMAIL_PROVIDER=http")
+
+        return self
 
 settings = Settings()

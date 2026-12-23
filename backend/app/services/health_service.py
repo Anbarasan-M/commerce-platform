@@ -242,6 +242,7 @@ def get_overall_health_status(db: Session) -> tuple[int, dict[str, Any]]:
                 "reservation_expiry_worker": {"status": "unknown"},
                 "settlement_audit_worker": {"status": "unknown"},
                 "job_run_maintenance_worker": {"status": "unknown"},
+                "notification_worker": {"status": "unknown"},
             },
         }
 
@@ -262,6 +263,11 @@ def get_overall_health_status(db: Session) -> tuple[int, dict[str, Any]]:
         "job_run_maintenance_worker",
         stale_after_seconds=settings.HEALTH_JOB_PRUNE_STALE_SECONDS,
     )
+    notification_health = check_scheduled_worker_health(
+        db,
+        "notification_worker",
+        stale_after_seconds=settings.HEALTH_NOTIFICATION_STALE_SECONDS,
+    )
 
     components = {
         "database": db_health,
@@ -270,6 +276,7 @@ def get_overall_health_status(db: Session) -> tuple[int, dict[str, Any]]:
         "reservation_expiry_worker": expiry_health,
         "settlement_audit_worker": audit_health,
         "job_run_maintenance_worker": maintenance_health,
+        "notification_worker": notification_health,
     }
     worker_statuses = [
         c["status"] for name, c in components.items() if name != "database"
