@@ -450,25 +450,35 @@ def post_seller_order_refund_entries(
         raise ValueError("Seller business not found")
 
     posted: list[SellerLedgerEntry] = []
-    debit_amount = -Decimal(str(refund.amount)).quantize(
+    # Tax remains outside SellerLedgerEntry (never credited on capture, never debited on refund).
+    tax_refund = Decimal(str(getattr(refund, "tax_refund_amount", None) or "0.00")).quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
     )
-    debit_entry, _ = post_ledger_entry(
-        db,
-        business_id=seller_order.business_id,
-        entry_type="refund_debit",
-        amount=debit_amount,
-        currency=refund.currency,
-        source_type="refund",
-        source_id=refund.id,
-        seller_order_id=seller_order.id,
-        payment_id=payment.id,
-        refund_id=refund.id,
-        description=(
-            f"Refund {refund.refund_number} debit for {seller_order.seller_order_number}"
-        ),
-    )
-    posted.append(debit_entry)
+    if tax_refund < Decimal("0.00"):
+        raise ValueError("tax_refund_amount cannot be negative")
+    seller_debit_base = max(
+        Decimal("0.00"),
+        Decimal(str(refund.amount)).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP) - tax_refund,
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    if seller_debit_base > Decimal("0.00"):
+        debit_amount = -seller_debit_base
+        debit_entry, _ = post_ledger_entry(
+            db,
+            business_id=seller_order.business_id,
+            entry_type="refund_debit",
+            amount=debit_amount,
+            currency=refund.currency,
+            source_type="refund",
+            source_id=refund.id,
+            seller_order_id=seller_order.id,
+            payment_id=payment.id,
+            refund_id=refund.id,
+            description=(
+                f"Refund {refund.refund_number} debit for {seller_order.seller_order_number}"
+            ),
+        )
+        posted.append(debit_entry)
 
     # Preserve existing reversal entry on replay without recalculating against newer refunds.
     existing_reversal = db.execute(

@@ -1974,20 +1974,32 @@ def _calculate_marketplace_return_refund_eligibility_locked(
         raise ValueError("Return contains no items to refund")
 
     raw_merchandise_value = Decimal("0.00")
+    raw_tax_value = Decimal("0.00")
     this_return_units = 0
     for return_item, order_item, shipment in return_items:
         if order_item.seller_order_id != seller_order.id or shipment.seller_order_id != seller_order.id:
             raise ValueError("Return item does not belong to this SellerOrder")
         raw_merchandise_value += Decimal(str(order_item.unit_price)) * return_item.quantity
+        item_tax_total = Decimal(str(getattr(order_item, "tax_amount", None) or "0.00")).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        if item_tax_total > Decimal("0.00") and order_item.quantity > 0:
+            raw_tax_value += (
+                item_tax_total * Decimal(return_item.quantity) / Decimal(order_item.quantity)
+            ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
         this_return_units += return_item.quantity
     raw_merchandise_value = raw_merchandise_value.quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
     )
+    raw_tax_value = raw_tax_value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
     so_subtotal = Decimal(str(seller_order.subtotal)).quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
     )
     so_discount = Decimal(str(seller_order.discount_amount)).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
+    so_tax = Decimal(str(getattr(seller_order, "tax_amount", None) or "0.00")).quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
     )
     so_total = Decimal(str(seller_order.total_amount)).quantize(
@@ -2074,6 +2086,7 @@ def _calculate_marketplace_return_refund_eligibility_locked(
                 func.sum(func.coalesce(Refund.commissionable_refund_amount, Refund.amount)),
                 0,
             ),
+            func.coalesce(func.sum(Refund.tax_refund_amount), 0),
         ).where(
             Refund.seller_order_id == seller_order.id,
             Refund.is_orphaned_capture_refund.is_(False),
@@ -2086,6 +2099,9 @@ def _calculate_marketplace_return_refund_eligibility_locked(
     reserved_so_merch = Decimal(str(reserved_so_raw[1])).quantize(
         MONEY_QUANT, rounding=ROUND_HALF_UP
     )
+    reserved_so_tax = Decimal(str(reserved_so_raw[2])).quantize(
+        MONEY_QUANT, rounding=ROUND_HALF_UP
+    )
 
     seller_order_total_remaining = max(
         Decimal("0.00"), so_total - reserved_so_total
@@ -2093,9 +2109,24 @@ def _calculate_marketplace_return_refund_eligibility_locked(
     seller_order_merchandise_remaining = max(
         Decimal("0.00"), commissionable_base - reserved_so_merch
     ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
-    # Ordinary merchandise returns exclude shipping.
+    seller_order_tax_remaining = max(
+        Decimal("0.00"), so_tax - reserved_so_tax
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    # Exact final-return adjustment for tax rounding drift across partial returns.
+    is_final_tax_return = (
+        total_so_units > 0 and (prior_refunded_units + this_return_units) >= total_so_units
+    )
+    return_tax_cap = (
+        seller_order_tax_remaining
+        if is_final_tax_return
+        else min(raw_tax_value, seller_order_tax_remaining)
+    ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    # Ordinary merchandise returns exclude shipping; tax refund is tracked separately.
     seller_order_refundable_balance = min(
-        seller_order_total_remaining, seller_order_merchandise_remaining
+        seller_order_total_remaining,
+        seller_order_merchandise_remaining + seller_order_tax_remaining,
     ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
     payment_refundable_balance, _ = _compute_payment_refundable_balances(
@@ -2117,7 +2148,7 @@ def _calculate_marketplace_return_refund_eligibility_locked(
         Decimal("0.00")
         if has_existing
         else min(
-            return_specific_cap,
+            return_specific_cap + return_tax_cap,
             seller_order_refundable_balance,
             payment_refundable_balance,
         ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
@@ -2131,8 +2162,10 @@ def _calculate_marketplace_return_refund_eligibility_locked(
         "raw_merchandise_value": raw_merchandise_value,
         "commissionable_base": commissionable_base,
         "return_specific_cap": return_specific_cap,
+        "return_tax_cap": return_tax_cap,
         "seller_order_total_remaining": seller_order_total_remaining,
         "seller_order_merchandise_remaining": seller_order_merchandise_remaining,
+        "seller_order_tax_remaining": seller_order_tax_remaining,
         "seller_order_refundable_balance": seller_order_refundable_balance,
         "payment_refundable_balance": payment_refundable_balance,
         "max_refundable_amount": max_refundable,
@@ -2281,19 +2314,22 @@ def initiate_marketplace_return_refund(
         if eligibility["has_active_or_processed_refund"]:
             raise ValueError("Refund already initiated or processed for this return")
 
-        if eligibility["return_specific_cap"] <= Decimal("0.00"):
+        return_combined_cap = (
+            eligibility["return_specific_cap"] + eligibility.get("return_tax_cap", Decimal("0.00"))
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+        if return_combined_cap <= Decimal("0.00"):
             raise ValueError("No eligible return refund balance found")
 
         if quant_override is not None:
-            if quant_override > eligibility["return_specific_cap"]:
+            if quant_override > return_combined_cap:
                 raise ValueError(
                     "Override amount cannot exceed the eligible return amount "
-                    f"of {eligibility['return_specific_cap']}"
+                    f"of {return_combined_cap}"
                 )
             refund_amount = quant_override
             audit_reason = f"Return {return_request.return_number} override: {norm_override_reason}"
         else:
-            refund_amount = eligibility["return_specific_cap"]
+            refund_amount = return_combined_cap
             clean_reason = reason.strip() if reason and reason.strip() else None
             audit_reason = (
                 f"Return {return_request.return_number}: {clean_reason}"
@@ -2311,11 +2347,23 @@ def initiate_marketplace_return_refund(
                 f"Refund amount exceeds SellerOrder refundable balance of "
                 f"{eligibility['seller_order_refundable_balance']}"
             )
-        if refund_amount > eligibility["return_specific_cap"]:
+        if refund_amount > return_combined_cap:
             raise ValueError(
                 f"Refund amount exceeds eligible return amount of "
-                f"{eligibility['return_specific_cap']}"
+                f"{return_combined_cap}"
             )
+
+        # Keep merchandise (commissionable_refund_amount) and tax (tax_refund_amount) strictly separated.
+        comm_refund_amount = min(
+            refund_amount,
+            eligibility["return_specific_cap"],
+            eligibility["seller_order_merchandise_remaining"],
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+        tax_refund_amount = min(
+            max(Decimal("0.00"), refund_amount - comm_refund_amount),
+            eligibility.get("return_tax_cap", Decimal("0.00")),
+            eligibility.get("seller_order_tax_remaining", Decimal("0.00")),
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
         _, payment_balances = _compute_payment_refundable_balances(db, payments=payments)
         target_payment = next(
@@ -2334,7 +2382,8 @@ def initiate_marketplace_return_refund(
             provider=target_payment.provider,
             provider_payment_id=target_payment.provider_payment_id,
             amount=refund_amount,
-            commissionable_refund_amount=refund_amount,
+            commissionable_refund_amount=comm_refund_amount,
+            tax_refund_amount=tax_refund_amount,
             refund_type="return",
             is_orphaned_capture_refund=False,
             currency=target_payment.currency,
@@ -2459,6 +2508,12 @@ def initiate_marketplace_seller_order_refund(
         so_discount = Decimal(str(seller_order.discount_amount)).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
         )
+        so_shipping = Decimal(str(seller_order.shipping_fee)).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
+        so_tax = Decimal(str(getattr(seller_order, "tax_amount", None) or "0.00")).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
         so_total = Decimal(str(seller_order.total_amount)).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
         )
@@ -2473,6 +2528,7 @@ def initiate_marketplace_seller_order_refund(
                     func.sum(func.coalesce(Refund.commissionable_refund_amount, Refund.amount)),
                     0,
                 ),
+                func.coalesce(func.sum(Refund.tax_refund_amount), 0),
             ).where(
                 Refund.seller_order_id == seller_order.id,
                 Refund.is_orphaned_capture_refund.is_(False),
@@ -2485,6 +2541,9 @@ def initiate_marketplace_seller_order_refund(
         reserved_so_comm = Decimal(str(reserved_raw[1])).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
         )
+        reserved_so_tax = Decimal(str(reserved_raw[2])).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
 
         remaining_so_total = max(Decimal("0.00"), so_total - reserved_so_total).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
@@ -2492,20 +2551,23 @@ def initiate_marketplace_seller_order_refund(
         remaining_so_comm = max(Decimal("0.00"), commissionable_base - reserved_so_comm).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
         )
+        remaining_so_tax = max(Decimal("0.00"), so_tax - reserved_so_tax).quantize(
+            MONEY_QUANT, rounding=ROUND_HALF_UP
+        )
         already_refunded_shipping = max(
-            Decimal("0.00"), reserved_so_total - reserved_so_comm
+            Decimal("0.00"), reserved_so_total - reserved_so_comm - reserved_so_tax
         )
         so_shipping_component = max(
-            Decimal("0.00"), so_total - commissionable_base
+            Decimal("0.00"), min(so_shipping, so_total - commissionable_base - so_tax)
         )
         remaining_so_shipping = max(
             Decimal("0.00"), so_shipping_component - already_refunded_shipping
         ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
         max_so_eligible = (
-            remaining_so_comm + remaining_so_shipping
+            remaining_so_comm + remaining_so_tax + remaining_so_shipping
             if include_shipping
-            else remaining_so_comm
+            else remaining_so_comm + remaining_so_tax
         ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
         max_so_eligible = min(max_so_eligible, remaining_so_total).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
@@ -2527,10 +2589,15 @@ def initiate_marketplace_seller_order_refund(
                 f"Refund amount exceeds Payment refundable balance of {payment_refundable_balance}"
             )
 
-        # Commission reversal applies strictly to merchandise net of discount (excludes shipping).
+        # Strict separation: merchandise -> tax -> shipping.
+        # Commission reversal applies strictly to commissionable_refund_amount only.
         commissionable_refund_amount = min(refund_amount, remaining_so_comm).quantize(
             MONEY_QUANT, rounding=ROUND_HALF_UP
         )
+        tax_refund_amount = min(
+            max(Decimal("0.00"), refund_amount - commissionable_refund_amount),
+            remaining_so_tax,
+        ).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
         target_payment = next(
             (p for p, bal in payment_balances if bal >= refund_amount),
@@ -2556,6 +2623,7 @@ def initiate_marketplace_seller_order_refund(
             provider_payment_id=target_payment.provider_payment_id,
             amount=refund_amount,
             commissionable_refund_amount=commissionable_refund_amount,
+            tax_refund_amount=tax_refund_amount,
             refund_type="cancellation",
             is_orphaned_capture_refund=False,
             currency=target_payment.currency,

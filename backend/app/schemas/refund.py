@@ -49,6 +49,7 @@ class RefundResponse(BaseModel):
     provider_refund_id: str | None = None
     amount: Decimal
     commissionable_refund_amount: Decimal | None = None
+    tax_refund_amount: Decimal = Decimal("0.00")
     currency: str
     status: str
     refund_type: str = "standard"
