@@ -89,6 +89,13 @@ class Product(Base):
         Text,
         nullable=True,
     )
+
+    tax_class: Mapped[str] = mapped_column(
+        String(50),
+        default="standard",
+        server_default="standard",
+        nullable=False,
+    )
     
     categories: Mapped[list["Category"]] = relationship(
     secondary="product_categories",

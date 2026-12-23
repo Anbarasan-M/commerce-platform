@@ -44,6 +44,10 @@ class Order(Base):
             "total_amount >= 0",
             name="ck_order_total_amount_non_negative",
         ),
+        CheckConstraint(
+            "tax_amount >= 0",
+            name="ck_order_tax_amount_non_negative",
+        ),
         UniqueConstraint(
             "cart_id",
             name="uq_order_cart"
@@ -147,6 +151,18 @@ class Order(Base):
         Numeric(12, 2),
         nullable=False,
         default=Decimal("0.00")
+    )
+
+    tax_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        server_default="0.00",
+    )
+
+    tax_snapshot: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
     )
 
     total_amount: Mapped[Decimal] = mapped_column(

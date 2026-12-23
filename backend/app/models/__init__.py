@@ -45,3 +45,5 @@ from app.models.payment_recovery_window import PaymentRecoveryWindow
 from app.models.admin_audit_outbox import AdminAuditOutbox
 from app.models.settlement_audit_outbox import SettlementAuditOutbox
 from app.models.notification_outbox import NotificationOutbox
+from app.models.shipping_rule import ShippingRule
+from app.models.tax_rule import TaxRule

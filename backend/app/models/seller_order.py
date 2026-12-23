@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    JSON,
     Numeric,
     String,
     UniqueConstraint,
@@ -33,6 +34,9 @@ class SellerOrder(Base):
         ),
         CheckConstraint(
             "total_amount >= 0", name="ck_seller_order_total_non_negative"
+        ),
+        CheckConstraint(
+            "tax_amount >= 0", name="ck_seller_order_tax_amount_non_negative"
         ),
         CheckConstraint(
             "commission_rate >= 0 AND commission_rate <= 1",
@@ -106,6 +110,20 @@ class SellerOrder(Base):
     )
     discount_amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), nullable=False, default=Decimal("0.00")
+    )
+    tax_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        server_default="0.00",
+    )
+    tax_snapshot: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+    shipping_rule_snapshot: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
     )
     total_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
 

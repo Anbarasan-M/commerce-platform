@@ -125,6 +125,13 @@ class Refund(Base):
         nullable=True,
     )
 
+    tax_refund_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        server_default="0.00",
+    )
+
     provider_payment_id: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
@@ -169,6 +176,10 @@ class Refund(Base):
             "OR (is_orphaned_capture_refund AND refund_type = 'orphaned_capture' "
             "AND seller_order_id IS NULL AND return_id IS NULL)",
             name="ck_refunds_orphaned_capture_invariant",
+        ),
+        CheckConstraint(
+            "tax_refund_amount >= 0 AND tax_refund_amount <= amount",
+            name="ck_refund_tax_refund_amount_range",
         ),
         UniqueConstraint(
             "provider",

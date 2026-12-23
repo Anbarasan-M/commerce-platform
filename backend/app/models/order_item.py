@@ -6,6 +6,7 @@ from decimal import Decimal
 from sqlalchemy import (
     CheckConstraint,
     Index,
+    JSON,
     Uuid,
     String,
     Integer,
@@ -36,6 +37,10 @@ class OrderItem(Base):
         CheckConstraint(
             "line_total >= 0",
             name="ck_order_item_line_total_non_negative",
+        ),
+        CheckConstraint(
+            "tax_amount >= 0",
+            name="ck_order_item_tax_amount_non_negative",
         ),
         Index(
             "ix_order_items_order_id",
@@ -105,6 +110,18 @@ class OrderItem(Base):
     line_total: Mapped[Decimal] = mapped_column(
         Numeric(12, 2),
         nullable=False
+    )
+
+    tax_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        server_default="0.00",
+    )
+
+    tax_snapshot: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
     )
 
     created_at: Mapped[datetime] = mapped_column(
